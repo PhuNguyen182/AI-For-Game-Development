@@ -3,6 +3,7 @@
 End-to-end tests for the framework hooks: feeds each hook the JSON Claude Code sends and checks the exit code.
 Runs under the same PowerShell that runs it (pwsh 7 on Windows/macOS/Linux, or Windows PowerShell 5.1). Exit 1 on any failure.
 #>
+param([string]$Part)
 # Continue, not Stop: Windows PowerShell 5.1 turns a native command's stderr into a terminating error under Stop.
 $ErrorActionPreference = 'Continue'
 $hooks = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -67,6 +68,8 @@ Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue
 try {
     New-Item -ItemType Directory -Force $tmp | Out-Null
     Write-Output "Shell: $shell ($($PSVersionTable.PSVersion))"
+    # -Part <name>: only that part file below runs; the main body is skipped.
+    if (-not $Part) {
 
     # An aborted run must not leave the console on the code page the bugs root fixture pins: the restore sits in the finally.
     $selfAst = [Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$null)
@@ -3422,6 +3425,33 @@ Bug: bug-1" 'Verdict: Request changes' 'c5' | Out-Null
     }
     $out = & $shell -NoProfile -NonInteractive -File $ilVerifier 2>&1
     Check 'verify: a whole-layer run passes over a violating .md in in-layer scripts/ and assets/ and a folder with no SKILL.md' ($LASTEXITCODE -eq 0 -and ($out -join "`n") -cnotmatch 'FAIL') $true
+    }
+
+    # Parts: each <name>.tests.ps1 beside this file is dot-sourced here, so it shares Check, Invoke-HookUtf8, $tmp and $fakeKey.
+    $parts = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.tests.ps1' -File | Sort-Object Name)
+    if ($Part) {
+        $parts = @($parts | Where-Object { $_.Name -eq "$Part.tests.ps1" })
+        if (-not $parts.Count) { Write-Output "FAIL  part '$Part': no $Part.tests.ps1 beside run.ps1"; $failures++ }
+    }
+    foreach ($partFile in $parts) {
+        Write-Output "Part: $($partFile.Name)"
+        . $partFile.FullName
+    }
+
+    # The vendor suite needs pwsh 7: a full run starts it as a child and counts its exit code; without pwsh it is an OBS skip, never a pass.
+    if (-not $Part) {
+        $vendorSuite = Join-Path $hooks '../tools/tests/vendor.tests.ps1'
+        if (Test-Path -LiteralPath $vendorSuite) {
+            $pwsh7 = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($pwsh7) {
+                $vsOut = & $pwsh7.Source -NoProfile -NonInteractive -File $vendorSuite 2>&1
+                $vsCode = $LASTEXITCODE
+                foreach ($line in @($vsOut)) { Write-Output "VS    $line" }
+                Check 'vendor suite (pwsh 7 child) passes' $vsCode 0
+            }
+            else { Observe 'vendor suite' 'skipped: no pwsh 7 on PATH' }
+        }
+    }
 }
 catch {
     # A method's exception ends this try: without this line the checks after it were skipped and the suite still read as passed.
