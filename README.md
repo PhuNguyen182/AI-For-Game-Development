@@ -75,7 +75,7 @@ Both commands accept `-DryRun` (print the report, write nothing) and `-Force` (t
 | A framework file you edited | Keep yours and write the framework's version beside it as `<file>.framework-new`. Merge it, delete it, or rerun with `-Force`. Old versions are backed up under .claude/.framework-backup/ |
 | `.claude/settings.json` | Merge: add the framework's permissions, env keys and hooks. Your other settings stay |
 | `.gitignore`, `.gitattributes` | Append the framework's missing lines |
-| `CLAUDE.md`, `.xerjignore`, `.memory/sources.txt`, `.workflow/` | Create at install if missing, never overwrite |
+| `CLAUDE.md` (from `.claude/skills/new-project/references/claude-md-template.md`), `.xerjignore`, `.memory/sources.txt`, `.workflow/` | Create at install if missing, never overwrite |
 
 The state of the last sync is in the file .claude/.framework-manifest.json. Commit it.
 

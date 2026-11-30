@@ -1,39 +1,12 @@
-# CLAUDE.md — `<Project Name>`
+# CLAUDE.md — AI-For-Game-Development framework
 
-<!-- Template. Fill every Value cell; an empty Override keeps the default. Rules live in .claude/rules/. -->
-
-## Summary
-- Game: <one line — genre, fantasy, what the player does>
-- Core loop: <action → reward → progression>
-- Audience / milestone: <who plays it · where production is now>
+This repo is the agent framework (`.claude/`), not a game: no Unity project, no GDD, no Editor.
 
 | Project | Value |
 |---|---|
-| Profile | hyper-casual / mid-core / hard-core |
-| Genre / reference games | e.g. match-3 — Royal Match |
-| Dimension | 2D / 3D |
-| Input | touch / gamepad / keyboard+mouse |
-| Platforms | |
-| Unity version / render pipeline | / URP |
-| Multiplayer | no |
-| Stack headline | networking · backend · ads · IAP · analytics — or none |
-| Full tech stack | `docs/tech-stack.md` — read before adding or choosing a package, SDK or service |
-| Perf budget per device tier (frame ms · GC/frame · RAM · draw calls · install size) | |
-| Min OS / device | |
-| Compliance | COPPA / GDPR / none |
-| Art / asset source | placeholder / store pack / custom |
-| Save / offline | local only / cloud · offline-capable yes / no |
-| Localization | EN only / list of languages |
-| GDD path | `docs/gdd.md` |
-| KPI targets per milestone (D1/D7/D30, ARPDAU, crash-free) | — or unset |
-| Data pack | `.memory/advisory/data/<period>/` — or none |
-| Unity CLI editor alias | |
-| Build targets | |
-| Test command | |
-| MCP servers configured | |
-| Code search | xerj prefix `<p>` / Grep |
-
-| Override | Default | Value |
-|---|---|---|
-| Feature root | `Assets/_Project/Scripts/` | |
-| Namespaces | asmdef `rootNamespace` + path relative to its folder | |
+| Profile | n/a — framework repo; record a feature's `profile` as `n/a — framework repo` |
+| Game-project template | `.claude/skills/new-project/references/claude-md-template.md` — `framework-sync.ps1` seeds it as a target's `CLAUDE.md` |
+| Feature root | `.claude/` |
+| Test command | `pwsh -NoProfile -File .claude/hooks/tests/run.ps1` · `python3 -I .claude/skills/<skill>/scripts/test_*.py` · `/verify-layer` |
+| Code search | xerj prefix `ai-for-game-development` / Grep |
+| Unity CLI · MCP · build targets | none |

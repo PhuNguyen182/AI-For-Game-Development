@@ -7,8 +7,9 @@ argument-hint: "<project path, or 'new'>"
 # /new-project
 
 ## 1. Identity — one `AskUserQuestion` call (≤4 questions)
+- **Seed:** no `CLAUDE.md` → copy [claude-md-template.md](references/claude-md-template.md) to it. An adopted project's own `CLAUDE.md` keeps its text; add the template's missing rows.
 - **Questions:** Profile · platforms · multiplayer · render pipeline.
-- **Answers:** write them into `CLAUDE.md`, plus its 3-line Summary from the GDD or the main GD's pitch.
+- **Answers:** write them into `CLAUDE.md` Value cells, plus its 3-line Summary from the GDD or the main GD's pitch.
 - **Unity version:** from `ProjectSettings/ProjectVersion.txt`.
 
 ## 2. Project
@@ -65,7 +66,7 @@ Assets/_Project/Scripts/Shared/Server/          _Project.Scripts.Shared.Server  
 | mid-core | 30–60 fps on Android mid + oldest supported iOS · 0 B GC/frame steady state · ≤ 200 draw calls · ≤ 1 GB RAM |
 | hard-core | main-GD-defined per tier |
 
-- **Answer:** write the answer into `CLAUDE.md` → Perf budget, every metric with its unit and tier.
+- **Answer:** write the answer into `CLAUDE.md` → Perf budget, one row per device tier, every metric in its column's unit.
 - **Left-out metric:** a metric left out gets no verdict from `performance-qa-engineer`.
 
 ## 7. State
