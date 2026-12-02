@@ -380,6 +380,116 @@ if ($Mode -eq 'Install') {
     }
 }
 
+# ---------- vendor files (vendor-sync.ps1: AGENTS.md, .agents/, .codex/, .githooks/) ----------
+# Built from this target's own CLAUDE.md by the target's own vendor-sync, synced above; a dry run has copied nothing, so
+# it runs the source's against the target, writing nothing. vendor-sync refuses a file it did not generate (a
+# project-owned AGENTS.md): reported here, never overwritten. A failure only warns: the files above are in place.
+function Invoke-VendorSync {
+    $ErrorActionPreference = 'Continue'
+    # A framework source without the vendor layer (an older release) has nothing to build: no warning.
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.claude/tools/vendor-sync.ps1') -PathType Leaf)) {
+        return @{ Note = 'skipped - this framework source has no vendor-sync.ps1' }
+    }
+    if ($DryRun -and $seeded.Contains('CLAUDE.md')) {
+        return @{ Note = 'skipped - built from the CLAUDE.md this install creates; the real run builds them' }
+    }
+    $vsScript = if ($DryRun) { Join-Path $SourceRoot '.claude/tools/vendor-sync.ps1' } else { Join-Path $Target '.claude/tools/vendor-sync.ps1' }
+    $vsArgs = @('-NoProfile', '-NonInteractive', '-File', $vsScript, '-Root', $Target)
+    if ($DryRun) { $vsArgs += '-LayerRoot', $SourceRoot, '-DryRun' }
+    $out = @(); $code = -1
+    try {
+        $out = @(& (Get-Process -Id $PID).Path @vsArgs 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+    }
+    catch { $out = @($_.Exception.Message) }
+    $sum = [regex]::Match(($out -join "`n"), '(?m)^vendor-sync: (\d+) written, (\d+) unchanged, (\d+) removed, (\d+) refused')
+    if (-not $sum.Success -or $code -notin 0, 1) {
+        $last = @($out | Where-Object { $_.Trim() } | Select-Object -Last 1)
+        $why = if ($last.Count) { ": $($last[0].Trim())" } else { '' }
+        return @{ Warn = "vendor files: not built - vendor-sync exited $code$why. Fix that, then run pwsh -NoProfile -File .claude/tools/vendor-sync.ps1 in $Target." }
+    }
+    $refusedFiles = @($out | ForEach-Object { if ($_ -match '^(?:REFUSED|KEPT) (.+?): ') { $Matches[1] } })
+    $parts = @()
+    if ([int]$sum.Groups[1].Value -gt 0) { $parts += "written $($sum.Groups[1].Value)" }
+    if ([int]$sum.Groups[3].Value -gt 0) { $parts += "removed $($sum.Groups[3].Value)" }
+    if ($refusedFiles.Count) { $parts += "refused $($refusedFiles -join ', ') (project-owned, left as is)" }
+    if (-not $parts.Count) { $parts = @('up to date') }
+    return @{ Note = $parts -join ' | ' }
+}
+$vendorResult = Invoke-VendorSync
+
+# ---------- git hooks (core.hooksPath -> .githooks) ----------
+# The generated .githooks/ run the framework's native secret scans and chain Git LFS. Set only where nothing is lost:
+# no hooksPath anywhere (local, global, system) and no hook in .git/hooks/ but git's samples and Git LFS's own stubs,
+# which .githooks/ chains. Anything else is the project's: refused with one report line, config unchanged, exit 0.
+function Test-LfsStub([string]$Path, [string]$Name) {
+    # Git LFS's generated hook: shebang, the `command -v git-lfs` guard that only prints and exits, `git lfs <name> "$@"`.
+    $body = @((Get-Content -LiteralPath $Path) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+    if ($body.Count -ne 2) { return $false }
+    $guard = '^command -v git-lfs >/dev/null 2>&1 \|\| \{ (?:echo|printf) >&2 "[^"$`]*"(?: "[^"$`]*")?; exit 2; \}$'
+    return ($body[0] -cmatch $guard -and $body[1] -ceq ('git lfs ' + $Name + ' "$@"'))
+}
+
+function Format-GitOrigin([string]$Origin) {
+    if ($Origin -match '^(\w+):"(.*)"$') { return "$($Matches[1]):" + ($Matches[2] -replace '\\(.)', '$1') }
+    return $Origin
+}
+
+function Set-HooksPath {
+    $ErrorActionPreference = 'Continue'
+    # A framework source that ships no git hook templates has no .githooks/ to point at: leave git's config alone.
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.claude/vendors/githooks') -PathType Container)) {
+        return @{ Note = 'skipped - this framework source ships no .claude/vendors/githooks/' }
+    }
+    $dry = if ($DryRun) { ' (dry run: config unchanged)' } else { '' }
+    # git exits 1 for "no such key"; anything else is a read failure, never "unset".
+    $lines = @(git -C $Target config --show-scope --show-origin --get-all core.hooksPath 2>$null)
+    $code = $LASTEXITCODE
+    if ($code -notin 0, 1) { return @{ Warn = "git hooks: not set - git config could not read core.hooksPath (exit $code)" } }
+    if ($code -eq 0 -and $lines.Count) {
+        # The last value wins: it is the one git uses.
+        $p = ([string]$lines[-1]).Split("`t", 3)
+        $value = if ($p.Count -eq 3) { $p[2] } else { [string]$lines[-1] }
+        $origin = if ($p.Count -eq 3) { "$($p[0]) $(Format-GitOrigin $p[1])" } else { 'unknown origin' }
+        $norm = ($value.Trim() -replace '\\', '/').TrimEnd('/')
+        $same = $norm -ceq '.githooks' -or $norm -ceq './.githooks'
+        if (-not $same -and [IO.Path]::IsPathRooted($value)) {
+            try { $same = $pathCmp.Equals([IO.Path]::GetFullPath($value).TrimEnd('\', '/'), (Join-Path $Target '.githooks')) } catch { $same = $false }
+        }
+        if ($same) { return @{ Note = 'already set' } }
+        return @{ Note = "refused: $value ($origin) - chain .githooks/pre-commit and pre-push from your hooks, or unset it and re-run" }
+    }
+    # No hooksPath: git runs the hooks in the common git dir (a linked worktree shares its main checkout's).
+    $common = ([string](git -C $Target rev-parse --git-common-dir 2>$null)).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $common) { return @{ Warn = 'git hooks: not set - git rev-parse --git-common-dir failed' } }
+    if (-not [IO.Path]::IsPathRooted($common)) { $common = Join-Path $Target $common }
+    $hooksDir = [IO.Path]::GetFullPath((Join-Path $common 'hooks'))
+    $chained = @(Get-ChildItem -LiteralPath (Join-Path $SourceRoot '.claude/vendors/githooks') -File | ForEach-Object Name)
+    $lfs = @(); $other = @()
+    if (Test-Path -LiteralPath $hooksDir -PathType Container) {
+        foreach ($f in (Get-ChildItem -LiteralPath $hooksDir -File -Force | Sort-Object Name)) {
+            if ($f.Name.EndsWith('.sample', [StringComparison]::Ordinal)) { continue }
+            # An LFS stub .githooks/ has no counterpart for would stop running: that one is the project's too.
+            if ($chained -ccontains $f.Name -and (Test-LfsStub $f.FullName $f.Name)) { $lfs += $f.Name } else { $other += $f.Name }
+        }
+    }
+    if ($other.Count) {
+        $rel = [IO.Path]::GetRelativePath($Target, $hooksDir) -replace '\\', '/'
+        $list = ($other | ForEach-Object { "$rel/$_" }) -join ', '
+        return @{ Note = "refused: $list (not Git LFS stubs; core.hooksPath would stop them) - chain .githooks/pre-commit and pre-push from your hooks, or move them out and re-run" }
+    }
+    if (-not $DryRun -and -not (Test-Path -LiteralPath (Join-Path $Target '.githooks/pre-commit') -PathType Leaf)) {
+        return @{ Warn = 'git hooks: not set - .githooks/pre-commit is missing (vendor-sync did not build it); fix vendor-sync, then re-run' }
+    }
+    if (-not $DryRun) {
+        git -C $Target config --local core.hooksPath .githooks 2>$null
+        if ($LASTEXITCODE -ne 0) { return @{ Warn = "git hooks: not set - git config --local core.hooksPath failed (exit $LASTEXITCODE)" } }
+    }
+    $how = if ($lfs.Count) { 'set (LFS hooks chained)' } else { 'set' }
+    return @{ Note = "$how$dry" }
+}
+$hooksResult = Set-HooksPath
+
 # ---------- manifest ----------
 if (-not $DryRun) {
     $manifest = [ordered]@{
@@ -401,6 +511,9 @@ Write-Host ("  added {0} | updated {1} | unchanged {2} | kept local edits {3} | 
 Write-Host "  settings.json: $settingsNote"
 if ($giNote) { Write-Host "  .gitignore: $giNote" }
 if ($gaNote) { Write-Host "  .gitattributes: $gaNote" }
+foreach ($r in @($vendorResult, $hooksResult)) { if ($r.Warn) { Write-Warning $r.Warn } }
+if ($vendorResult.Note) { Write-Host "  vendor files: $($vendorResult.Note)" }
+if ($hooksResult.Note) { Write-Host "  git hooks: $($hooksResult.Note)" }
 foreach ($x in $journalWarnings) { Write-Warning $x }
 if ($seeded.Count) { Write-Host "  created (project-owned): $($seeded -join ', ')" }
 if ($seedKept.Count) { Write-Host "  kept your existing: $($seedKept -join ', ')" }
