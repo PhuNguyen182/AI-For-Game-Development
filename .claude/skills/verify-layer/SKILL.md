@@ -44,3 +44,10 @@ allowed-tools: PowerShell, Bash, Read
 | Workflows | `.claude/workflows/` holds only `.js` starting with `export const meta` |
 | Tables | every row has the header's cell count |
 | `unity:*` skills | plugin installed locally (soft) |
+| Vendor sync | with `.claude/vendors/vendors.json`: `vendor-sync.ps1 -Check` exits 0; each `STALE` or `SECRET` line fails a whole-layer run; `-File` on a vendor input or generated output warns "generated files stale: run vendor-sync" |
+| `AGENTS.md` | ≤ 24,000 B |
+| Vendor primitives | no `AskUserQuestion`, `SubagentStop`, `SubagentHandback`, `Workflow(`, `mcp__`, `CLAUDE_PROJECT_DIR` or `${CLAUDE_SKILL_DIR}` in `AGENTS.md` (Project section exempt), `.agents/skills/**`, `.codex/agents/*.toml`, or their sources (an exported skill's source may hold `${CLAUDE_SKILL_DIR}`); an exported `SKILL.md` frontmatter holds only `name` (= folder) and `description` (≤ 1,024 chars) |
+| Vendor eligibility | no non-claude vendor on a gate agent, an Editor role, an adviser, `cto` or `technical-architect`; every tier, chain class, chain vendor and skill named exists; an enabled role's skills are in `export_skills` |
+| Envelope enum | the schema's `status` enum equals the agent-protocol `Status:` line, in order |
+| Hooks path | whole layer, when `.githooks/` exists: `core.hooksPath` = `.githooks` (soft) |
+| Role without agent | a `vendors.json` role with no agent file has `tier` and a `body` file that exists |
