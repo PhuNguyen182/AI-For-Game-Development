@@ -588,7 +588,7 @@ class TestLedger(Base):
 # ---------------------------------------------------------------- feature CSV tables
 
 ROW = {
-    "log": {"agent": "general-purpose (T1)", "lane": "serial", "changed": "`a.py`, `b.py`", "verified": "tests 12 OK", "attempts": "1/4", "limitations": "none"},
+    "log": {"agent": "general-purpose (T1)", "vendor": "codex:gpt-6.2-sol/medium", "lane": "serial", "changed": "`a.py`, `b.py`", "verified": "tests 12 OK", "attempts": "1/4", "limitations": "none"},
     "tests": {"criterion": "AC1", "test_id": "`test_a.py`", "mode": "automated", "owner": "qa-automation-engineer", "last_result": "12 OK"},
     "decisions": {"date": "2026-11-05", "kind": "decision", "decision": "CP2 approved", "cost": "one review round"},
     "limitations": {"date": "2026-11-05", "text": "Python 3.10 runtime not run", "accepted_by": "main GD"},
@@ -770,21 +770,21 @@ class TestCsvDoctor(CsvBase):
 
     def test_crlf_and_bom_are_reported_and_normalized(self):
         self.register()
-        p = self.write("log", b"\xef\xbb\xbfid,agent,lane,changed,verified,attempts,limitations\r\nL-001,QA,serial,\"a, b\",ok,1/1,none\r\n")
+        p = self.write("log", b"\xef\xbb\xbfid,agent,vendor,lane,changed,verified,attempts,limitations\r\nL-001,QA,claude,serial,\"a, b\",ok,1/1,none\r\n")
         err = self.csv_no("doctor", "log")
         self.assertIn("UTF-8 BOM", err)
         self.assertIn("CRLF line endings", err)
         self.assertIn("csv doctor: clean (log)", self.csv("doctor", "log", "--fix"))
-        self.assertEqual(p.read_bytes(), b'id,agent,lane,changed,verified,attempts,limitations\nL-001,QA,serial,"a, b",ok,1/1,none\n')
+        self.assertEqual(p.read_bytes(), b'id,agent,vendor,lane,changed,verified,attempts,limitations\nL-001,QA,claude,serial,"a, b",ok,1/1,none\n')
 
     def test_malformed_rows_are_reported_for_a_hand_fix_and_kept(self):
         self.register()
-        body = (b"id,agent,lane,changed,verified,attempts,limitations\nL-001,QA,serial\nL-002,QA,serial,\"a\nb\",ok,1,none\n"
-                b"X-9,QA,,,,,\nL-003,QA,,key " + FAKE_KEY.encode() + b",,,\nL-004, QA,,,,,\n")
+        body = (b"id,agent,vendor,lane,changed,verified,attempts,limitations\nL-001,QA,serial\nL-002,QA,claude,serial,\"a\nb\",ok,1,none\n"
+                b"X-9,QA,claude,,,,,\nL-003,QA,claude,,key " + FAKE_KEY.encode() + b",,,\nL-004, QA,claude,,,,,\n")
         p = self.write("log", body)
         code, out, err = self.run_cli("csv", "doctor", "log", "--feature", "shop", "--fix")
         self.assertEqual(code, 1)
-        for want in ("line 2: 3 values, expected 7", "line 3: a line break in changed", "line 5: bad id", "line 6: refused: secret-shaped value in changed",
+        for want in ("line 2: 3 values, expected 8", "line 3: a line break in changed", "line 5: bad id", "line 6: refused: secret-shaped value in changed",
                      "line 7: agent is not in its stored form"):
             self.assertIn(want, err)
         self.assertNotIn(FAKE_KEY, out + err)
@@ -1161,9 +1161,9 @@ class TestMigrate(MigrateBase):
             {"id": "D-002", "date": "", "kind": "decision", "decision": "Accepted without a date: a waiver of AC3.", "cost": ""},
             {"id": "D-003", "date": "2026-11-08", "kind": "stop-rule", "decision": "Stop rule: qa root-caused 2026-11-08 · extra dispatch: unused", "cost": ""}])
         self.assertEqual(self.rows("log", "alpha-feature"), [
-            {"id": "L-001", "agent": "git-expert", "lane": "serial", "changed": "branch at `abc1234`", "verified": "`git branch`", "attempts": "1/1", "limitations": "none"},
-            {"id": "L-002", "agent": "general-purpose (T1)", "lane": "serial", "changed": "`a.py`, `b.py` | two files", "verified": "tests 12 OK", "attempts": "1/4", "limitations": "Commit made"},
-            {"id": "L-003", "agent": "code-reviewer", "lane": "parallel", "changed": "none", "verified": "Approve", "attempts": "1", "limitations": "Lows fixed"}])
+            {"id": "L-001", "agent": "git-expert", "vendor": "claude", "lane": "serial", "changed": "branch at `abc1234`", "verified": "`git branch`", "attempts": "1/1", "limitations": "none"},
+            {"id": "L-002", "agent": "general-purpose (T1)", "vendor": "claude", "lane": "serial", "changed": "`a.py`, `b.py` | two files", "verified": "tests 12 OK", "attempts": "1/4", "limitations": "Commit made"},
+            {"id": "L-003", "agent": "code-reviewer", "vendor": "claude", "lane": "parallel", "changed": "none", "verified": "Approve", "attempts": "1", "limitations": "Lows fixed"}])
         self.assertEqual(self.rows("tests", "alpha-feature"), [{"id": "T-001", "criterion": "AC1", "test_id": "`test_alpha.py`", "mode": "automated",
                                                                 "owner": "qa-automation-engineer", "last_result": "12 OK"}])
         self.assertEqual([(r["text"], r["mirrored"]) for r in self.rows("limitations", "alpha-feature")],
@@ -1593,11 +1593,11 @@ class TestCsvFormulaPrefix(CsvBase):
         self.register()
         p = self.path("log")
         p.parent.mkdir(parents=True, exist_ok=True)
-        body = (b'id,agent,lane,changed,verified,attempts,limitations\n'
-                b'L-001,QA,serial,"=HYPERLINK(""x"")",ok,1/1,\n'
-                b'L-002,QA,,-2+3,,,\n'
-                b'L-003,QA,,item list,by main GD,,\n'
-                b"L-004,QA,,-- cmd|' /C calc'!A0,,,\n")
+        body = (b'id,agent,vendor,lane,changed,verified,attempts,limitations\n'
+                b'L-001,QA,claude,serial,"=HYPERLINK(""x"")",ok,1/1,\n'
+                b'L-002,QA,claude,,-2+3,,,\n'
+                b'L-003,QA,claude,,item list,by main GD,,\n'
+                b"L-004,QA,claude,,-- cmd|' /C calc'!A0,,,\n")
         p.write_bytes(b"\xef\xbb\xbf" + body)
         code, out, err = self.run_cli("csv", "doctor", "log", "--feature", "shop")
         self.assertEqual(code, 1)
@@ -1611,6 +1611,157 @@ class TestCsvFormulaPrefix(CsvBase):
         self.assertEqual(code, 1)
         self.assertIn("line 2: changed: starts with =", err)
         self.assertEqual(p.read_bytes(), body)  # BOM repaired, the formula cells written back for a hand fix
+
+
+class TestCsvLogVendor(CsvBase):
+    """RC-LogVendor: the log table's vendor column, the legacy-header upgrade, vendor-downgrade and --by vendor."""
+    LEGACY = (b"id,agent,lane,changed,verified,attempts,limitations\n"
+              b'L-001,git-expert,serial,"`a.py`, `b.py`",tests 12 OK,1/4,none\n'
+              b"L-002,code-reviewer,parallel,none,Approve,1,\n")
+    UPGRADED = (b"id,agent,vendor,lane,changed,verified,attempts,limitations\n"
+                b'L-001,git-expert,claude,serial,"`a.py`, `b.py`",tests 12 OK,1/4,none\n'
+                b"L-002,code-reviewer,claude,parallel,none,Approve,1,\n")
+
+    def write_log(self, data: bytes, slug=None):
+        p = self.root / ".workflow" / "features" / (slug or self.slug) / "log.csv"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def test_columns_label_and_legacy_tuple(self):
+        t = records.TABLES["log"]
+        self.assertEqual(t.columns, ("id", "agent", "vendor", "lane", "changed", "verified", "attempts", "limitations"))
+        self.assertEqual(t.labels[2], "Vendor")
+        self.assertEqual(records.LEGACY_COLUMNS["log"], ("id", "agent", "lane", "changed", "verified", "attempts", "limitations"))
+        self.assertIn("vendor-downgrade", records.DECISION_KINDS)
+
+    def test_add_without_vendor_stores_claude(self):
+        self.register()
+        self.assertEqual(self.csv("add", "log", stdin={"agent": "csharp-engineer (T3)", "lane": "serial"}).strip(), "L-001")
+        self.assertEqual(self.rows("log")[0]["vendor"], "claude")
+        self.assertTrue(self.path("log").read_bytes().startswith(b"id,agent,vendor,lane,changed,verified,attempts,limitations\nL-001,csharp-engineer (T3),claude,serial,"))
+        self.csv("add", "log", stdin={"agent": "QA", "vendor": ""})
+        self.assertEqual(self.rows("log")[1]["vendor"], "claude")
+
+    def test_add_with_a_vendor_value_stores_it_as_given(self):
+        self.register()
+        for v in ("codex:gpt-6.2-sol/medium", "codex", "claude:opus/high", "my-vendor:Model_2.1-x/low"):
+            with self.subTest(vendor=v):
+                rid = self.csv("add", "log", stdin={"agent": "csharp-engineer", "vendor": v}).strip()
+                self.assertEqual([r["vendor"] for r in self.rows("log") if r["id"] == rid], [v])
+        self.csv("update", "log", "L-001", stdin={"vendor": "claude"})
+        self.assertEqual(self.rows("log")[0]["vendor"], "claude")
+
+    def test_a_bad_vendor_shape_is_refused(self):
+        self.register()
+        self.csv("add", "log", stdin={"agent": "QA"})
+        before = self.path("log").read_bytes()
+        for bad in ("Codex", "1codex", "codex:", ":gpt", "codex:gpt 6", "codex gpt", "codex:gpt$x", "codex:a:b", "_codex", "codex::x"):
+            with self.subTest(vendor=bad):
+                self.assertIn("vendor: expected", self.csv_no("add", "log", stdin={"agent": "QA", "vendor": bad}))
+                self.assertIn("vendor: expected", self.csv_no("update", "log", "L-001", stdin={"vendor": bad}))
+        self.assertIn("vendor: required", self.csv_no("update", "log", "L-001", stdin={"vendor": ""}))
+        self.assertIn("vendor: starts with =", self.csv_no("add", "log", stdin={"agent": "QA", "vendor": "=x"}))
+        self.assertEqual(self.path("log").read_bytes(), before)
+
+    def test_legacy_header_is_a_fix_problem_and_reads_as_claude(self):
+        self.register()
+        p = self.write_log(self.LEGACY)
+        code, out, err = self.run_cli("csv", "doctor", "log", "--feature", "shop")
+        self.assertEqual(code, 1)
+        self.assertIn("legacy header without vendor", err)
+        self.assertIn("vendor claude in every row", err)
+        self.assertNotIn("header is", err)
+        self.assertNotIn("writes refused", err)
+        self.assertEqual([r["vendor"] for r in self.rows("log")], ["claude", "claude"])
+        self.assertIn("| ID | Agent | Vendor |", self.csv("render", "log"))
+        self.assertEqual(p.read_bytes(), self.LEGACY)  # reads never rewrite
+
+    def test_legacy_doctor_fix_rewrites_atomically_with_cells_byte_equal(self):
+        self.register()
+        p = self.write_log(self.LEGACY)
+        with mock.patch.object(records.os, "replace", wraps=os.replace) as rep:
+            out = self.csv("doctor", "log", "--fix")
+        self.assertIn("header upgraded, vendor added to 2 row(s)", out)
+        self.assertIn("csv doctor: clean (log)", out)
+        self.assertEqual([Path(c.args[1]) for c in rep.call_args_list], [p])
+        self.assertTrue(Path(rep.call_args_list[0].args[0]).name.startswith(".log.csv."))
+        self.assertEqual(p.read_bytes(), self.UPGRADED)
+        old = [line.split(b",", 2) for line in self.LEGACY.splitlines()[1:]]
+        new = [line.split(b",", 3) for line in self.UPGRADED.splitlines()[1:]]
+        for o, n in zip(old, new):
+            self.assertEqual((n[0], n[1], n[2], n[3]), (o[0], o[1], b"claude", o[2]))
+        self.assertEqual(list(p.parent.glob(".*.tmp")), [])
+        self.assertIn("csv doctor: clean", self.csv("doctor", "log"))
+
+    def test_legacy_add_and_update_rewrite_the_file(self):
+        self.register()
+        p = self.write_log(self.LEGACY)
+        code, out, err = self.run_cli("csv", "add", "log", "--feature", "shop", stdin={"agent": "csharp-engineer", "vendor": "codex:gpt-6.2-sol/medium"})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "L-003")  # stdout keeps its contract: the id alone
+        self.assertIn("legacy header upgraded", err)
+        self.assertEqual(p.read_bytes(), self.UPGRADED + b"L-003,csharp-engineer,codex:gpt-6.2-sol/medium,,,,,\n")
+        self.assertEqual(list(p.parent.glob(".*.tmp")), [])
+        # update, even with no change, upgrades a legacy file too
+        self.write_log(self.LEGACY)
+        code, out, err = self.run_cli("csv", "update", "log", "L-002", "--feature", "shop", stdin={"verified": "Approve"})
+        self.assertEqual(code, 0, err)
+        self.assertIn("L-002: no change", out)
+        self.assertIn("legacy header upgraded", err)
+        self.assertEqual(p.read_bytes(), self.UPGRADED)
+
+    def test_a_blocked_legacy_file_keeps_its_header_and_refuses_writes(self):
+        self.register()
+        body = b"\xef\xbb\xbf" + self.LEGACY + b"L-003,QA,serial\nL-004,QA,claude,serial,a,b,c,d\n"
+        p = self.write_log(body)
+        self.assertIn("writes refused", self.csv_no("add", "log", stdin={"agent": "QA"}))
+        code, out, err = self.run_cli("csv", "doctor", "log", "--feature", "shop", "--fix")
+        self.assertEqual(code, 1)
+        self.assertIn("line 4: 3 values, expected 7", err)
+        self.assertIn("line 5: 8 values, expected 7", err)
+        self.assertEqual(p.read_bytes(), body[3:])  # BOM gone; legacy header and every row as they were
+
+    def test_decision_kind_vendor_downgrade(self):
+        self.register()
+        self.csv("add", "decisions", stdin={"kind": "vendor-downgrade", "decision": "codex exhausted: main GD chose claude sonnet for T3"})
+        self.assertEqual(self.rows("decisions")[0]["kind"], "vendor-downgrade")
+        self.csv("update", "decisions", "D-001", stdin={"kind": "decision"})
+        self.csv("update", "decisions", "D-001", stdin={"kind": "vendor-downgrade"})
+        self.assertIn("csv doctor: clean", self.csv("doctor", "decisions"))
+
+    def test_render_by_vendor_table_and_json(self):
+        self.register()
+        for agent, vendor in (("csharp-engineer (T1)", "codex:gpt-6.2-sol/medium"), ("general-purpose (T2)", "codex:gpt-6.2-sol/high"),
+                              ("code-reviewer", None), ("qa-lead", "claude:opus/high"), ("ui-engineer", "codex"),
+                              ("main session (T0)", None), ("Main session", "codex"), ("Notes", None), ("notes: barrier", None)):
+            self.csv("add", "log", stdin=dict({"agent": agent}, **({"vendor": vendor} if vendor else {})))
+        lines = self.csv("render", "log", "--by", "vendor").splitlines()
+        self.assertEqual(lines, ["| Vendor | Dispatches | Share |", "|---|---|---|", "| codex | 3 | 60.0% |", "| claude | 2 | 40.0% |"])
+        got = json.loads(self.csv("render", "log", "--by", "vendor", "--json"))
+        self.assertEqual(got, [{"vendor": "codex", "dispatches": 3, "share": 60.0}, {"vendor": "claude", "dispatches": 2, "share": 40.0}])
+
+    def test_render_by_vendor_all_features_and_usage_errors(self):
+        self.register()
+        self.register(slug="other")
+        self.csv("add", "log", stdin={"agent": "csharp-engineer", "vendor": "codex:gpt-6.2-sol/medium"})
+        legacy = self.write_log(self.LEGACY, slug="other")
+        got = json.loads(self.ok("csv", "render", "log", "--by", "vendor", "--all", "--json"))
+        self.assertEqual(got, [{"vendor": "claude", "dispatches": 2, "share": 66.7}, {"vendor": "codex", "dispatches": 1, "share": 33.3}])
+        self.assertIn("| claude | 2 | 66.7% |", self.ok("csv", "render", "log", "--by", "vendor", "--all"))
+        self.assertEqual(legacy.read_bytes(), self.LEGACY)  # a read never rewrites
+        self.assertEqual(json.loads(self.ok("csv", "render", "log", "--by", "vendor", "--feature", "other", "--json"))[0]["dispatches"], 2)
+        self.assertIn("exactly one of", self.no("csv", "render", "log", "--by", "vendor", "--all", "--feature", "shop", code=2))
+        self.assertIn("exactly one of", self.no("csv", "render", "log", "--by", "vendor", code=2))
+        self.assertIn("log table only", self.no("csv", "render", "tests", "--by", "vendor", "--feature", "shop", code=2))
+        self.assertIn("--feature <slug> is required", self.no("csv", "render", "log", code=2))
+        self.assertIn("with --by vendor only", self.no("csv", "render", "log", "--feature", "shop", "--json", code=2))
+        self.no("csv", "render", "log", "--by", "agent", "--feature", "shop", code=2)
+        empty = Path(self.tmp) / "empty"
+        empty.mkdir()
+        self.assertEqual(json.loads(self.ok("csv", "render", "log", "--by", "vendor", "--all", "--json", root=empty)), [])
+        self.write_log(b"id,agent\nL-001,QA\n", slug="other")
+        self.assertIn("header is", self.no("csv", "render", "log", "--by", "vendor", "--all"))
 
 
 if __name__ == "__main__":

@@ -72,7 +72,7 @@ Synthesized from `../scripts/records.py` and `../scripts/journal.py`; commands i
 ## Feature CSV tables (`records.py csv`)
 | Table | File | Columns |
 |---|---|---|
-| `log` | `.workflow/features/<slug>/log.csv` | `id, agent, lane, changed, verified, attempts, limitations` |
+| `log` | `.workflow/features/<slug>/log.csv` | `id, agent, vendor, lane, changed, verified, attempts, limitations` |
 | `tests` | `.workflow/features/<slug>/tests.csv` | `id, criterion, test_id, mode, owner, last_result` |
 | `decisions` | `.workflow/features/<slug>/decisions.csv` | `id, date, kind, decision, cost` |
 | `limitations` | `.workflow/features/<slug>/limitations.csv` | `id, date, text, accepted_by, mirrored` |
@@ -82,9 +82,10 @@ Synthesized from `../scripts/records.py` and `../scripts/journal.py`; commands i
 | Column | Rule |
 |---|---|
 | `id` | `<prefix>-###` (`L`, `T`, `D`, `LIM`, `DEBT`, `N`), assigned as the file's highest + 1, never given, never updated |
-| required | `log.agent`, `tests.criterion`, `decisions.kind` (default `decision`) and `.decision`, `limitations.text`, `debt.kind` and `.text`, `notes.text` |
+| required | `log.agent` and `.vendor` (default `claude`), `tests.criterion`, `decisions.kind` (default `decision`) and `.decision`, `limitations.text`, `debt.kind` and `.text`, `notes.text` |
 | `date` | `YYYY-MM-DD`, a real date; `add` fills today (UTC) when absent; a migrated row may hold none |
-| `decisions.kind` | `decision` · `extra-round` · `stop-rule` · `waiver` · `accepted-gap`; `extra-round` and `stop-rule` are refused on `add` and `update` |
+| `log.vendor` | `^[a-z][a-z0-9-]*(:[A-Za-z0-9._/-]+)?$`: the vendor id, then optionally `:<model>/<effort>`, e.g. `codex:gpt-6.2-sol/medium`; omitted or empty on `add` → `claude`; any other shape refused |
+| `decisions.kind` | `decision` · `extra-round` · `stop-rule` · `waiver` · `accepted-gap` · `vendor-downgrade`; `extra-round` and `stop-rule` are refused on `add` and `update` |
 | `debt.kind`, `debt.state` | `workaround` · `limitation` · `accepted-gap`; `Open` (default) · `Paid` |
 | `debt.source` | Optional: `BUG-####`, a feature slug, or `framework` |
 | `notes.state` | `Open` (default) · `Debt` · `Promoted:<doc>` |
@@ -95,6 +96,8 @@ Synthesized from `../scripts/records.py` and `../scripts/journal.py`; commands i
 - **File:** a header row, UTF-8 with no BOM, LF, RFC 4180 quoting by Python `csv`; written to a temp file beside it, then `os.replace`. A header-only file is never written.
 - **Feature:** `log`, `tests`, `decisions`, `limitations` need a registry row or `.workflow/features/<slug>.md`; `debt` and `notes` need the registry's `feature_root`, a folder inside the project root.
 - **Writes:** refused from a linked worktree, and on a file with a blocking problem; `update` on a duplicated id is refused, `add` is not.
+- **Legacy header:** a `log.csv` with the old header `id, agent, lane, changed, verified, attempts, limitations` (`LEGACY_COLUMNS`) is repairable, not blocking: reads show `vendor` `claude`; `csv doctor --fix` and the next `csv add` or `csv update log` rewrite it (temp file, then `os.replace`) with the current header, `claude` in every old row and every other cell unchanged; one stderr line says so, stdout keeps its shape. With a blocking problem too, `--fix` keeps the old header and rows.
+- **Dispatch share:** `csv render log --by vendor --feature <slug>|--all [--json]` prints `| Vendor | Dispatches | Share |`: log rows grouped on `vendor` before `:`, rows whose `agent` starts with `main session` or `Notes` (any case) left out, most dispatches first, share in percent to one decimal; `--json` prints `[{"vendor", "dispatches", "share"}]`. `--all` reads every `.workflow/features/*/log.csv`; a blocking problem in any refuses. Exit 2 for `--by` on another table, both or neither of `--feature` and `--all`, or `--all`/`--json` without `--by`.
 - **Feature commands:** `feature extra-round` appends `kind extra-round`, decision `<counter> +<n>: <note>`; `feature stop-rule` appends `kind stop-rule`, decision `<counter> root-caused · extra dispatch: <v>`. The row is staged before the journal write and moved in after it; if that move fails the journal stands and the refusal names `csv add decisions`.
 
 ### `csv doctor`
@@ -102,7 +105,7 @@ Synthesized from `../scripts/records.py` and `../scripts/journal.py`; commands i
 |---|---|---|
 | Header not the table's columns, wrong value count, a line break in a value, a bad id, not UTF-8 | blocking | Reported for a hand fix; the row is written back unchanged |
 | Duplicate id (a union merge of two branches) | duplicate | Later rows renumbered past the high water |
-| BOM, CRLF, blank line, a repeated header row, a header-only or empty file | repairable | Normalized; a file with no rows is deleted |
+| BOM, CRLF, blank line, a repeated header row, a header-only or empty file, a legacy `log.csv` header | repairable | Normalized; a file with no rows is deleted; a legacy header gets `vendor` `claude` |
 | A value a write would refuse, redact or trim, a formula-prefix cell included | value | Reported for a hand fix; `--fix` never rewrites a value |
 
 - **Exit:** 1 while any problem is left, one stderr line each; values are never echoed.
