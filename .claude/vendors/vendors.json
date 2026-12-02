@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "vendors": {
+    "claude": {},
+    "codex": {
+      "exe": "codex",
+      "max_parallel": 2,
+      "cooldown_minutes": 60,
+      "total_timeout_min": 60,
+      "login_check": ["codex", "login", "status"],
+      "exec_args": [
+        "-c", "shell_environment_policy.inherit=core",
+        "-c", "sandbox_workspace_write.network_access=false",
+        "--ignore-user-config",
+        "--disable", "apps",
+        "--disable", "plugins",
+        "--disable", "memories",
+        "--disable", "image_generation",
+        "-c", "web_search=\"disabled\""
+      ],
+      "hook_trust": {
+        "decision": "D-015",
+        "requires": "vendor-sync.ps1 -Check exit 0",
+        "args": ["-c", "projects={'<main-lower>'={trust_level='trusted'}}", "--dangerously-bypass-hook-trust"]
+      },
+      "read_deny": {
+        "decision": "D-016, D-017",
+        "applies_to_sandbox": "workspace-write",
+        "replaces": "--sandbox",
+        "profile": "fwworker",
+        "paths": ["~/.ssh", "~/.android", "~/.gnupg", "~/.aws", "~/.codex"],
+        "skip_missing": true,
+        "entry": "'<abs>'='deny'",
+        "args": ["-c", "permissions.<name>={extends=':workspace', filesystem={<entries>}}", "-c", "default_permissions=\"<name>\""]
+      },
+      "hook_tools": { "shell": "Bash", "write": "apply_patch" },
+      "limit_patterns": [
+        "(?i)you.?ve hit your usage limit",
+        "(?i)\\busage limit reached\\b",
+        "(?i)\\b(?:usage_limit_reached|usage_not_included|quota_exceeded|rate_limit_exceeded)\\b",
+        "(?i)\\bout of credits\\b",
+        "(?i)\\brate limit (?:exceeded|reached)\\b",
+        "(?i)\\bstatus 429\\b|\\btoo many requests\\b"
+      ],
+      "reset_patterns": [
+        {
+          "kind": "at",
+          "regex": "(?i)try again at (?<when>[^.]+?)\\.(?:\\s|$)",
+          "zone": "local",
+          "strip": "(?<=\\d)(?:st|nd|rd|th)(?=,)",
+          "formats": ["h:mm tt", "MMM d, yyyy h:mm tt"],
+          "source_formats": ["%-I:%M %p", "%b %-d<st|nd|rd|th>, %Y %-I:%M %p"]
+        },
+        {
+          "kind": "in",
+          "regex": "(?i)try again in\\s*(?<n>\\d+(?:\\.\\d+)?)\\s*(?<u>ms|s|seconds?)\\b"
+        },
+        {
+          "kind": "later",
+          "regex": "(?i)try again later",
+          "cooldown_minutes": 60
+        }
+      ],
+      "model_missing_patterns": [
+        "(?i)the '(?<model>[^']+)' model is not supported",
+        "(?i)\\bmodel_not_found\\b|\\bmodel not found\\b"
+      ],
+      "unavailable_order": ["auth", "server", "network"],
+      "unavailable_patterns": {
+        "auth": [
+          "(?i)\\bunauthori[sz]ed\\b",
+          "(?i)\\bmissing bearer\\b",
+          "(?i)\\bnot logged in\\b"
+        ],
+        "network": [
+          "(?i)\\b(?:error sending request|stream disconnected|failed to connect|connection (?:refused|reset|closed|aborted)|dns error|failed to lookup address|no such host|network (?:is )?unreachable|tls handshake|request timed out|operation timed out)\\b",
+          "(?i)\\bos error 1100[1-4]\\b"
+        ],
+        "server": [
+          "(?i)\\bstatus 5\\d\\d\\b",
+          "(?i)\\b(?:internal server error|bad gateway|service unavailable|gateway timeout|server_error|server is overloaded)\\b"
+        ]
+      },
+      "forbidden_prefixes": [
+        ["git", "push"],
+        ["git", "commit"],
+        ["git", "reset", "--hard"],
+        ["git", "clean"],
+        ["git", "checkout", "-f"],
+        ["git", "switch", "--discard-changes"],
+        ["git", "config"],
+        ["git", "worktree"],
+        ["git", "remote"],
+        ["git", "-c"],
+        ["git", "-C"],
+        ["unity"],
+        ["xerj", "feedback"],
+        ["xerj", "share"],
+        ["xerj", "init"],
+        ["codex"],
+        ["claude"],
+        ["gh"],
+        ["curl"],
+        ["curl.exe"],
+        ["wget"],
+        ["wget.exe"]
+      ]
+    }
+  },
+  "tiers": {
+    "fable": { "codex": { "model": "gpt-6.2-astra", "effort": "xhigh" } },
+    "opus": { "codex": { "model": "gpt-6.2-sol", "effort": "high" } },
+    "sonnet": { "codex": { "model": "gpt-6.2-sol", "effort": "medium" } },
+    "haiku": { "codex": { "model": "gpt-6-luna", "effort": "high" } }
+  },
+  "roles": {
+    "csharp-engineer": { "codex": true, "sandbox": "workspace-write", "class": "core-impl" },
+    "ci-cd-engineer": { "codex": true, "sandbox": "workspace-write", "class": "core-impl" },
+    "backend-engineer": { "codex": true, "sandbox": "workspace-write", "class": "core-impl", "claude_on_risk": true },
+    "sdk-platform-engineer": { "codex": true, "sandbox": "workspace-write", "class": "core-impl", "claude_on_risk": true },
+    "netcode-engineer": { "codex": true, "sandbox": "workspace-write", "class": "core-impl", "max_size": "M", "effort": "xhigh" },
+    "general-purpose": { "codex": true, "tier": "sonnet", "body": ".claude/vendors/roles/general-purpose.md", "sandbox": "workspace-write", "class": "framework-impl" },
+    "researcher": { "codex": false, "sandbox": "read-only", "class": "research" },
+    "log-triage": { "codex": false, "sandbox": "read-only", "class": "research" },
+    "code-reviewer": { "codex": false, "sandbox": "read-only", "class": "gate" },
+    "security-reviewer": { "codex": false, "sandbox": "read-only", "class": "gate" },
+    "qa-lead": { "codex": false, "sandbox": "read-only", "class": "gate" }
+  },
+  "chains": {
+    "core-impl": [
+      { "vendor": "codex" },
+      { "vendor": "claude" },
+      { "vendor": "codex", "model": "gpt-6.1-terra", "effort": "high", "downgrade": true }
+    ],
+    "fix-impl": [{ "vendor": "claude" }, { "vendor": "codex" }],
+    "framework-impl": [{ "vendor": "claude" }, { "vendor": "codex" }],
+    "research": [{ "vendor": "codex" }, { "vendor": "claude" }],
+    "gate": [{ "vendor": "claude" }]
+  },
+  "auto_downgrade": false,
+  "claude_saver": { "enter_pct": 70, "stop_pct": 90 },
+  "export_skills": ["agent-protocol", "csharp-standards"],
+  "protected_paths": [".claude/", ".codex/", ".agents/", "AGENTS.md", ".githooks/", ".gitignore", ".gitattributes", "CLAUDE.md"],
+  "always_refused": [".workflow/"],
+  "test_exes": ["dotnet", "python", "py", "pwsh", "node"]
+}
