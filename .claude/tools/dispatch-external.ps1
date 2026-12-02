@@ -18,6 +18,13 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
       One line per vendor: `<vendor>: <state>[ (<class>)][ until <reset>]`. -Json is built in T11.
   -Route -Role <r> -Step serial|lanes|fix|framework -Size S|M|L -Risk yes|no
       Prints `Route: <vendor>[ <model>/<effort>] - <reason>`.
+  -SetAuto on|off
+      Auto saver toggle (D-011, default off). on: writes only the statusLine key (pwsh running
+      .claude/hooks/statusline.ps1, with -ExecutionPolicy Bypass on Windows) into the untracked
+      <main>/.claude/settings.local.json, refusing (exit 64, no write) when that file already holds a statusLine key
+      this tool did not write, then sets claude.auto true. off: sets
+      claude.auto false and removes only that key; every other byte of the file stays. Never touches
+      ~/.claude/settings.json or .claude/settings.json. While claude.auto is true, -SetStatus claude=... is refused.
 
   Read deny (D-016, D-017, D-020): every workspace-write run passes one permission profile that denies the home paths,
   <main>/<read_deny.main_paths> (Unity Editor caches) and every ignored Editor-cache or secret-path entry the main
@@ -56,6 +63,7 @@ param(
     [string]$Step,
     [string]$Size,
     [string]$Risk,
+    [string]$SetAuto,
     [string]$RunWorker,
     [Parameter(ValueFromRemainingArguments = $true)][object[]]$Rest
 )
@@ -84,6 +92,7 @@ Usage:
   dispatch-external.ps1 -SetStatus <vendor>=<state> [-ResetAt <iso>]   (claude ok|saver|stop, codex ok|off)
   dispatch-external.ps1 -Status [-Json]
   dispatch-external.ps1 -Route -Role <r> -Step serial|lanes|fix|framework -Size S|M|L -Risk yes|no
+  dispatch-external.ps1 -SetAuto on|off
 '@
 
 # common.ps1: Find-Secrets, Find-AddedSecrets, Find-ForbiddenFiles, Get-BugsRoot, Get-GitExe and the path regexes.
@@ -1777,6 +1786,7 @@ function Invoke-SetStatusMode {
     }
     $main = Resolve-MainCheckout
     if (-not $main) { Stop-Usage 'run -SetStatus from inside the main checkout or one of its worktrees' }
+    if ($v -eq 'claude') { Assert-ClaudeManual $main }
     try { $entry = Update-VendorStatus (Get-StatusPath $main) $v @{ state = $s; reset_at = $resetText; class = $null; source = 'manual' } -Manual }
     catch { Stop-Internal $_.Exception.Message }
     $line = "${v}: $($entry.state)"
@@ -1821,6 +1831,239 @@ function Invoke-RouteMode {
 }
 
 # =================================================================================================================
+# Auto saver toggle (-SetAuto, D-011)
+# =================================================================================================================
+
+$script:AutoScriptRel = '.claude/hooks/statusline.ps1'
+$script:AutoSettingsRel = '.claude/settings.local.json'
+# The marker: a statusLine of exactly { type: command, command: "<...>/pwsh[.exe]" -NoProfile [-ExecutionPolicy Bypass] -File <script> }.
+$script:AutoCommandRx = '^"[^"\r\n]+[/\\]pwsh(?:\.exe)?" -NoProfile(?: -ExecutionPolicy Bypass)? -File \.claude/hooks/statusline\.ps1$'
+
+# While claude.auto is true the statusline owns the claude state: a manual claude state is refused.
+function Assert-ClaudeManual([string]$Main) {
+    $e = Get-VendorEntry (Read-StatusDoc (Get-StatusPath $Main)) 'claude'
+    if ($e -is [Collections.IDictionary] -and $e.Contains('auto') -and $e.auto -is [bool] -and $e.auto) {
+        Stop-Usage '-SetStatus claude=... is refused while the auto saver is on (claude.auto true); run -SetAuto off first'
+    }
+}
+
+# pwsh as PATH resolves it (an install-independent alias survives updates), else this process's own exe.
+function Get-AutoStatusLine {
+    $exe = $script:Pwsh
+    $cmd = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source -and [IO.Path]::IsPathRooted($cmd.Source)) { $exe = $cmd.Source }
+    $exe = $exe -replace '\\', '/'
+    if (-not $exe -or $exe -match '["\r\n]') { throw "this pwsh path cannot be written as a statusLine command: $exe" }
+    # Windows: a process-scope Bypass, as vendor-hook.ps1 does, so a Restricted or AllSigned user policy cannot stop the line
+    # (a Group Policy still wins).
+    $policy = ''
+    if ($IsWindows) { $policy = ' -ExecutionPolicy Bypass' }
+    return [ordered]@{ type = 'command'; command = "`"$exe`" -NoProfile$policy -File $script:AutoScriptRel" }
+}
+function Test-AutoStatusLine($Value) {
+    if (-not ($Value -is [Collections.IDictionary]) -or @($Value.Keys).Count -ne 2) { return $false }
+    return ($Value['type'] -is [string] -and $Value['type'] -ceq 'command' -and $Value['command'] -is [string] -and
+        $Value['command'] -cmatch $script:AutoCommandRx)
+}
+
+# A minimal scanner over a JSON object's top level, so an edit splices text and leaves every other byte as it was.
+function Skip-JsonWs([string]$T, [int]$I) {
+    while ($I -lt $T.Length -and ($T[$I] -eq ' ' -or $T[$I] -eq "`t" -or $T[$I] -eq "`r" -or $T[$I] -eq "`n")) { $I++ }
+    return $I
+}
+function Skip-JsonString([string]$T, [int]$I) {
+    for ($I++; $I -lt $T.Length; $I++) {
+        if ($T[$I] -eq '\') { $I++; continue }
+        if ($T[$I] -eq '"') { return $I + 1 }
+    }
+    throw 'an unterminated string'
+}
+function Skip-JsonValue([string]$T, [int]$I) {
+    if ($I -ge $T.Length) { throw 'a missing value' }
+    $c = $T[$I]
+    if ($c -eq '"') { return (Skip-JsonString $T $I) }
+    if ($c -eq '{' -or $c -eq '[') {
+        $depth = 0
+        while ($I -lt $T.Length) {
+            $c = $T[$I]
+            if ($c -eq '"') { $I = Skip-JsonString $T $I; continue }
+            if ($c -eq '/') { throw 'a comment' }
+            if ($c -eq '{' -or $c -eq '[') { $depth++ }
+            elseif ($c -eq '}' -or $c -eq ']') { $depth--; if ($depth -eq 0) { return $I + 1 } }
+            $I++
+        }
+        throw 'an unterminated object or array'
+    }
+    $m = [regex]::new('\G(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)').Match($T, $I)
+    if (-not $m.Success) { throw "an unexpected character at offset $I" }
+    return $I + $m.Length
+}
+# { Open; Members = List of { Name; KeyStart; ValueEnd } } of a text holding one JSON object.
+function Get-JsonTopMembers([string]$T) {
+    $members = [Collections.Generic.List[object]]::new()
+    $i = Skip-JsonWs $T 0
+    if ($i -ge $T.Length -or $T[$i] -ne '{') { throw 'no top-level object' }
+    $open = $i
+    $i = Skip-JsonWs $T ($i + 1)
+    if ($i -lt $T.Length -and $T[$i] -eq '}') { $close = $i }
+    else {
+        while ($true) {
+            if ($i -ge $T.Length -or $T[$i] -ne '"') { throw "a key expected at offset $i" }
+            $ks = $i
+            $ke = Skip-JsonString $T $i
+            $name = [string](ConvertFrom-JsonText $T.Substring($ks, $ke - $ks))
+            $i = Skip-JsonWs $T $ke
+            if ($i -ge $T.Length -or $T[$i] -ne ':') { throw "':' expected at offset $i" }
+            $i = Skip-JsonWs $T ($i + 1)
+            $ve = Skip-JsonValue $T $i
+            $members.Add([pscustomobject]@{ Name = $name; KeyStart = $ks; ValueEnd = $ve })
+            $i = Skip-JsonWs $T $ve
+            if ($i -lt $T.Length -and $T[$i] -eq ',') { $i = Skip-JsonWs $T ($i + 1); continue }
+            if ($i -lt $T.Length -and $T[$i] -eq '}') { $close = $i; break }
+            throw "',' or '}' expected at offset $i"
+        }
+    }
+    if ((Skip-JsonWs $T ($close + 1)) -ne $T.Length) { throw 'text after the top-level object' }
+    return [pscustomobject]@{ Open = $open; Members = $members }
+}
+# Inserted as the first member, reusing the text's own indent, so removing it gives back the same bytes.
+function Add-JsonTopMember([string]$T, $Scan, [string]$Member) {
+    $at = $Scan.Open + 1
+    if ($Scan.Members.Count) {
+        $ws = $T.Substring($at, $Scan.Members[0].KeyStart - $at)
+        return $T.Substring(0, $at) + $ws + $Member + ',' + $T.Substring($at)
+    }
+    $nl = "`n"
+    if ($T.Contains("`r`n")) { $nl = "`r`n" }
+    return $T.Substring(0, $at) + $nl + '  ' + $Member + $T.Substring($at)
+}
+function Remove-JsonTopMember([string]$T, $Scan, [int]$Index) {
+    $ms = $Scan.Members
+    if ($Index -lt $ms.Count - 1) { $from = $ms[$Index].KeyStart; $to = $ms[$Index + 1].KeyStart }
+    elseif ($Index -gt 0) { $from = $ms[$Index - 1].ValueEnd; $to = $ms[$Index].ValueEnd }
+    else { $from = $Scan.Open + 1; $to = $ms[$Index].ValueEnd }
+    return $T.Substring(0, $from) + $T.Substring($to)
+}
+
+function Write-SettingsText([string]$Path, [string]$Text, [bool]$Bom) {
+    $tmp = "$Path.$([guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"
+    [IO.File]::WriteAllText($tmp, $Text, [Text.UTF8Encoding]::new($Bom))
+    Move-Replace $tmp $Path
+}
+
+# Sets claude.auto under the status lock (temp file then rename); every other field and vendor stays.
+function Set-ClaudeAuto([string]$Path, [bool]$On) {
+    $dir = Split-Path $Path -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $lock = Enter-FileLock "$Path.lock" 2 30
+    try {
+        $doc = Read-StatusDoc $Path
+        if (-not $doc) { throw "$Path is not a vendor status document; -SetStatus codex=ok rewrites it" }
+        $entry = [ordered]@{ state = 'ok'; reset_at = $null; used_pct = $null; auto = $false; class = $null; source = 'manual'; updated_at = $null }
+        $old = Get-VendorEntry $doc 'claude'
+        if ($old -is [Collections.IDictionary]) { foreach ($k in @($old.Keys)) { $entry[[string]$k] = $old[$k] } }
+        $entry.auto = $On
+        $entry.updated_at = Format-Time ([DateTimeOffset]::Now)
+        $vendors = [ordered]@{}
+        foreach ($k in @($doc.vendors.Keys | Sort-Object)) { $vendors[[string]$k] = $doc.vendors[$k] }
+        $vendors['claude'] = $entry
+        Write-JsonFile $Path ([ordered]@{ version = 1; vendors = $vendors })
+        return $entry
+    }
+    finally { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+}
+
+function Invoke-SetAutoMode {
+    if ($SetAuto -cnotin 'on', 'off') { Stop-Usage "-SetAuto '$SetAuto' is not on or off" }
+    $on = $SetAuto -ceq 'on'
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -SetAuto from inside the main checkout or one of its worktrees' }
+    $rel = $script:AutoSettingsRel
+    $claudeDir = Join-Path $main '.claude'
+    $path = Join-Path $main $rel
+    foreach ($p in $claudeDir, $path) {
+        if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Stop-Usage "$p is a link; -SetAuto edits only a plain $rel (nothing written)"
+        }
+    }
+    if ((Invoke-GitOrThrow $main @('ls-files', '--', $rel)).Trim()) { Stop-Usage "$rel is tracked in $main; -SetAuto edits only an untracked file (nothing written)" }
+    if ($on -and -not (Test-Path -LiteralPath (Join-Path $main $script:AutoScriptRel) -PathType Leaf)) {
+        Stop-Usage "$main/$($script:AutoScriptRel) is missing (nothing written)"
+    }
+    $member = '"statusLine": ' + ((Get-AutoStatusLine) | ConvertTo-Json -Compress)
+    $origBytes = $null; $bom = $false; $origText = $null; $newText = $null; $note = $null
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $origBytes = [IO.File]::ReadAllBytes($path)
+        $bom = $origBytes.Length -ge 3 -and $origBytes[0] -eq 0xEF -and $origBytes[1] -eq 0xBB -and $origBytes[2] -eq 0xBF
+        $skip = 0; if ($bom) { $skip = 3 }
+        try {
+            $origText = [Text.UTF8Encoding]::new($false, $true).GetString($origBytes, $skip, $origBytes.Length - $skip)
+            $parsed = ConvertFrom-JsonText $origText
+            if (-not ($parsed -is [Collections.IDictionary])) { throw 'no top-level object' }
+            $scan = Get-JsonTopMembers $origText
+        }
+        catch { Stop-Usage "$path is not a plain UTF-8 JSON object ($($_.Exception.Message)); edit it by hand (nothing written)" }
+        $idx = @(for ($k = 0; $k -lt $scan.Members.Count; $k++) { if ($scan.Members[$k].Name -ceq 'statusLine') { $k } })
+        if ($idx.Count -gt 1) { Stop-Usage "$path holds statusLine more than once; fix it by hand (nothing written)" }
+        $ours = $idx.Count -eq 1 -and (Test-AutoStatusLine $parsed['statusLine'])
+        if ($on) {
+            if ($idx.Count -eq 1 -and -not $ours) {
+                Stop-Usage "$path already has a statusLine key that -SetAuto did not write; refused, nothing written (remove that key by hand to use the auto saver)"
+            }
+            if (-not $ours) { $newText = Add-JsonTopMember $origText $scan $member }
+        }
+        elseif ($ours) { $newText = Remove-JsonTopMember $origText $scan $idx[0] }
+        elseif ($idx.Count -eq 1) { $note = 'the statusLine key there is not this tool''s; left as is' }
+    }
+    elseif (Test-Path -LiteralPath $path) { Stop-Usage "$path is not a file (nothing written)" }
+    elseif ($on) { $newText = "{`n  $member`n}`n" }
+
+    if ($null -ne $newText) {
+        # Every other top-level key must come out equal, and statusLine must be ours (on) or gone (off).
+        try { $check = ConvertFrom-JsonText $newText } catch { Stop-Internal "the edited $rel would not parse: $($_.Exception.Message) (nothing written)" }
+        $before = @{}
+        if ($null -ne $origText) { $before = ConvertFrom-JsonText $origText }
+        $bad = $false
+        foreach ($k in @($before.Keys) + @($check.Keys)) {
+            if ([string]$k -ceq 'statusLine') { continue }
+            if (-not $before.Contains($k) -or -not $check.Contains($k) -or
+                (ConvertTo-Json -InputObject $before[$k] -Depth 100 -Compress) -cne (ConvertTo-Json -InputObject $check[$k] -Depth 100 -Compress)) { $bad = $true }
+        }
+        if ($on -and -not (Test-AutoStatusLine $check['statusLine'])) { $bad = $true }
+        if (-not $on -and $check.Contains('statusLine')) { $bad = $true }
+        if ($bad) { Stop-Internal "the edit of $rel did not keep the other keys as they were (nothing written)" }
+    }
+
+    $statusPath = Get-StatusPath $main
+    if ($on) {
+        if ($null -ne $newText) { Write-SettingsText $path $newText $bom }
+        try { $entry = Set-ClaudeAuto $statusPath $true }
+        catch {
+            $msg = $_.Exception.Message
+            if ($null -ne $newText) {
+                if ($null -ne $origBytes) { $t = "$path.$([guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"; [IO.File]::WriteAllBytes($t, $origBytes); Move-Replace $t $path }
+                else { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+            }
+            Stop-Internal "claude.auto not set, $rel restored: $msg"
+        }
+    }
+    else {
+        try { $entry = Set-ClaudeAuto $statusPath $false } catch { Stop-Internal "claude.auto not cleared, $rel untouched: $($_.Exception.Message)" }
+        if ($null -ne $newText) { Write-SettingsText $path $newText $bom }
+    }
+    [Console]::Out.WriteLine("auto: $SetAuto")
+    if ($on -and $null -ne $newText) { [Console]::Out.WriteLine("statusLine: written to $path -> $($script:AutoScriptRel)") }
+    elseif ($on) { [Console]::Out.WriteLine("statusLine: already set in $path") }
+    elseif ($null -ne $newText) { [Console]::Out.WriteLine("statusLine: removed from $path") }
+    elseif ($note) { [Console]::Out.WriteLine("statusLine: $note") }
+    else { [Console]::Out.WriteLine("statusLine: none in $path") }
+    $line = "claude: $($entry.state)"
+    if ($entry.reset_at) { $line += " until $($entry.reset_at)" }
+    [Console]::Out.WriteLine($line)
+    exit 0
+}
+
+# =================================================================================================================
 # Entry
 # =================================================================================================================
 
@@ -1831,8 +2074,9 @@ if ($PSBoundParameters.ContainsKey('Attach')) { $modes += 'Attach' }
 if ($PSBoundParameters.ContainsKey('SetStatus')) { $modes += 'SetStatus' }
 if ($Status) { $modes += 'Status' }
 if ($Route) { $modes += 'Route' }
+if ($PSBoundParameters.ContainsKey('SetAuto')) { $modes += 'SetAuto' }
 if ($PSBoundParameters.ContainsKey('RunWorker')) { $modes += 'RunWorker' }
-if ($modes.Count -ne 1) { Stop-Usage "pick exactly one of -BriefFile, -Attach, -SetStatus, -Status, -Route (got $($modes.Count))" }
+if ($modes.Count -ne 1) { Stop-Usage "pick exactly one of -BriefFile, -Attach, -SetStatus, -Status, -Route, -SetAuto (got $($modes.Count))" }
 $mode = $modes[0]
 $allowedParams = @{
     BriefFile = 'BriefFile', 'MaxWaitSec'
@@ -1840,6 +2084,7 @@ $allowedParams = @{
     SetStatus = 'SetStatus', 'ResetAt'
     Status    = 'Status', 'Json'
     Route     = 'Route', 'Role', 'Step', 'Size', 'Risk'
+    SetAuto   = @('SetAuto')
     RunWorker = @('RunWorker')
 }
 foreach ($k in $PSBoundParameters.Keys) {
@@ -1866,6 +2111,7 @@ try {
         'SetStatus' { Invoke-SetStatusMode }
         'Status' { Invoke-StatusMode }
         'Route' { Invoke-RouteMode }
+        'SetAuto' { Invoke-SetAutoMode }
     }
 }
 catch {
