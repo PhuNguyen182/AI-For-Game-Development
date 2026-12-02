@@ -151,6 +151,16 @@ id_rsa*
 .workflow/evidence/**/*.ips
 .workflow/evidence/**/*.crash
 .workflow/evidence/**/*.txt
+# External-worker runs (dispatch-external.ps1): event streams, envelopes, patches and logs stay local like the dumps
+# above; the vendor status file, run pointers, brief files and a worker's temp folder are per-machine state.
+.workflow/evidence/**/*.jsonl
+.workflow/evidence/**/*.json
+.workflow/evidence/**/*.patch
+.workflow/evidence/**/*.log
+.workflow/vendor-status.json*
+.workflow/runs/
+.workflow/briefs/
+.tmp-codex/
 
 # Zero-Mem: derived index and per-machine state (the files under .memory/ are the record)
 .memory/.index/

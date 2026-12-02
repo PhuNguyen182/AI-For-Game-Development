@@ -1,9 +1,33 @@
 # PreToolUse Bash|PowerShell on `git push`: block a radius-3 push form, and block when a commit not yet on any
 # remote adds a secret, a secret-bearing file (keystore, .env, service-account JSON) or a raw evidence dump.
+# -Native <remote> <url>: git's own pre-push hook (.githooks/pre-push), for a push made outside Claude Code. It reads the
+# ref lines git sends on stdin and runs the secret and file scans only: radius-3 forms are refused on the Claude path and by
+# the Codex rules, and --no-verify stays a human bypass.
+param([switch]$Native, [string]$Remote, [string]$Url)
 . "$PSScriptRoot/common.ps1"
 # Fail closed: an unexpected error must block the push, not let it through unscanned.
 trap { Block "Blocked: pre-push scan failed ($_) - the push was not scanned." }
 
+if ($Native) {
+    $root = Resolve-GitRoot @((Get-Location).Path) 'push' -AllowBare
+    if (-not $root) { Block 'Blocked: pre-push (native) could not name the repository - the push was not scanned.' }
+    # One line per ref: <local ref> <local sha> <remote ref> <remote sha>. A deletion sends an all-zero local sha.
+    $buffer = New-Object IO.MemoryStream
+    $stdin = [Console]::OpenStandardInput()
+    try { $stdin.CopyTo($buffer) } finally { $stdin.Dispose() }
+    $shas = @()
+    foreach ($line in ((New-Object Text.UTF8Encoding $false).GetString($buffer.ToArray()) -split "`r?`n")) {
+        if (-not $line.Trim()) { continue }
+        $f = @($line.Trim() -split '\s+')
+        if ($f.Count -ne 4 -or $f[1] -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { Block "Blocked: pre-push (native) cannot read the ref line '$line' git sent - the push was not scanned." }
+        if ($f[1] -match '^0+$') { continue }
+        $shas += $f[1]
+    }
+    if (-not $shas.Count) { exit 0 }  # only deletions, or nothing to push
+    # Every commit the pushed refs reach that no remote-tracking ref has: what this push can send.
+    $range = @('log') + @($shas | Select-Object -Unique) + @('--not', '--remotes', '--diff-merges=first-parent', '--format=')
+}
+else {
 $in = Read-HookInput
 if (-not $in) { Block 'Blocked: pre-push received no readable hook input - the push was not scanned.' }
 $cmd = [string]$in.tool_input.command
@@ -64,6 +88,7 @@ foreach ($row in (git -C $root config --get-regexp '^remote\..+\.(mirror|push)$'
 # them. backup/* anchors are left out: pushing one is refused above, and they may hold pre-rewrite history.
 # --diff-merges=first-parent: a merge commit's own changes (a hand-resolved conflict) are scanned too.
 $range = @('log', 'HEAD', '--branches', '--exclude=backup/*', '--tags', '--not', '--remotes', '--diff-merges=first-parent', '--format=')
+}
 $problems = @(Find-AddedSecrets (Get-GitDiffText $root ($range + @('-p', '--unified=0', '--no-color', '--text'))))
 # The same file rules as pre-commit (keystore, .env, service-account JSON, raw evidence) on every file those commits add.
 $problems += @(Find-ForbiddenFiles $root @(Get-GitRawChanges $root $range))

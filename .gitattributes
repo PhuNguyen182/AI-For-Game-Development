@@ -5,6 +5,13 @@
 # Bash fails on a CRLF checkout.
 .claude/skills/**/scripts/*.sh text eol=lf
 
+# Vendor outputs (vendor-sync.ps1) are LF on every checkout, so the generated-file hashes match; git hooks are sh scripts.
+AGENTS.md text eol=lf
+.agents/** text eol=lf
+.codex/** text eol=lf
+.githooks/* text eol=lf
+.claude/vendors/githooks/* text eol=lf
+
 # Bug journal: the truth behind .workflow/bugs.db (skill bugs). Branches append; a union merge keeps both sides.
 .workflow/bugs.jsonl text eol=lf merge=union
 
