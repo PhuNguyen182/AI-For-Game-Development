@@ -24,11 +24,12 @@
         "args": ["-c", "projects={'<main-lower>'={trust_level='trusted'}}", "--dangerously-bypass-hook-trust"]
       },
       "read_deny": {
-        "decision": "D-016, D-017",
+        "decision": "D-016, D-017, D-020",
         "applies_to_sandbox": "workspace-write",
         "replaces": "--sandbox",
         "profile": "fwworker",
         "paths": ["~/.ssh", "~/.android", "~/.gnupg", "~/.aws", "~/.codex"],
+        "main_paths": ["Library", "Temp", "Logs", "UserSettings"],
         "skip_missing": true,
         "entry": "'<abs>'='deny'",
         "args": ["-c", "permissions.<name>={extends=':workspace', filesystem={<entries>}}", "-c", "default_permissions=\"<name>\""]

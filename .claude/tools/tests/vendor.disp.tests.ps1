@@ -1,0 +1,699 @@
+# VS part: dispatch-external.ps1 (AC8c/f, AC12-AC17, AC21-AC23, AC29, AC30, AC34, AC36, AC37).
+# Dot-sourced by vendor.tests.ps1: uses its Check, Observe, New-Repo, Join-Output, $tmp, $fakeKey, $shell, $layer, $testsDir.
+# Every case runs in throwaway repos and worktrees under $tmp with a fake codex (fixtures/fake-codex.ps1 behind a shim
+# exe compiled here); never this checkout, never a real codex, never the real home folder.
+# VS-STATUS-JSON is written failing on purpose: -Status -Json is built in T11 (AC31).
+
+$dispTool = Join-Path $layer 'tools/dispatch-external.ps1'
+$dispLane = Join-Path $layer 'tools/lane-worktree.ps1'
+$dispFake = Join-Path $testsDir 'fixtures/fake-codex.ps1'
+$dispShimSrc = Join-Path $testsDir 'fixtures/fake-codex-shim.cs'
+$dispUtf8 = [Text.UTF8Encoding]::new($false)
+$dispEm = [string][char]0x2014
+
+if (-not $IsWindows) { Observe 'VS-DISP' 'skipped: the fake codex shim is compiled with Windows PowerShell'; return }
+
+# ---- shim: a real exe, so the dispatcher starts the fake exactly as it starts codex ------------------------------
+$dispShimDir = Join-Path $tmp 'disp-shim'
+New-Item -ItemType Directory -Force $dispShimDir | Out-Null
+$dispShim = Join-Path $dispShimDir 'codex.exe'
+$env:DISP_SHIM_SRC = $dispShimSrc
+$env:DISP_SHIM_OUT = $dispShim
+& powershell.exe -NoProfile -NonInteractive -Command 'Add-Type -Path $env:DISP_SHIM_SRC -OutputAssembly $env:DISP_SHIM_OUT -OutputType ConsoleApplication' 2>&1 | Out-Null
+Remove-Item Env:DISP_SHIM_SRC, Env:DISP_SHIM_OUT -ErrorAction SilentlyContinue
+Check 'VS-DISP fake codex shim builds' (Test-Path -LiteralPath $dispShim) $true
+if (-not (Test-Path -LiteralPath $dispShim)) { return }
+[IO.File]::WriteAllLines("$dispShim.target", @($shell, $dispFake))
+
+$dispHome = Join-Path $tmp 'disp-home'
+New-Item -ItemType Directory -Force $dispHome | Out-Null
+
+function Write-DispFile([string]$Root, [string]$Rel, [string]$Text) {
+    $full = Join-Path $Root $Rel
+    $dir = Split-Path $full -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    [IO.File]::WriteAllText($full, $Text, $dispUtf8)
+}
+function Get-DispGit([string]$Root, [string[]]$GitArgs) { return (Join-Output (git -C $Root -c core.quotepath=off @GitArgs 2>$null)).Trim() }
+
+function Write-DispAgent([string]$Main, [string]$Name, [string]$Model) {
+    Write-DispFile $Main ".claude/agents/$Name.md" "---`nname: $Name`nmodel: $Model`nskills:`n  - agent-protocol`n  - csharp-standards`n---`n`n## Role`nROLE-BODY-MARKER $Name`n"
+}
+
+# A main checkout with agents, an exported skill and a committed source file; vendors.json (exe = the shim), the
+# envelope schema and a vendor-sync stub sit untracked in it. $Patch edits the vendors.json hashtable.
+function New-DispMain([string]$Name, [scriptblock]$Patch) {
+    $main = New-Repo (Join-Path $tmp "disp-$Name")
+    Write-DispFile $main '.gitignore' ".claude/worktrees/`n.tmp-codex/`n.workflow/briefs/`n.workflow/runs/`n.workflow/evidence/`n.workflow/vendor-status.json*`n.env`n*.keystore`nLibrary/`nTemp/`nLogs/`nUserSettings/`n"
+    Write-DispFile $main 'src/Core.cs' "class Core { }`n"
+    Write-DispFile $main 'README.md' "fixture`n"
+    Write-DispAgent $main 'csharp-engineer' 'sonnet'
+    Write-DispAgent $main 'backend-engineer' 'sonnet'
+    Write-DispAgent $main 'netcode-engineer' 'opus'
+    Write-DispAgent $main 'code-reviewer' 'opus'
+    Write-DispAgent $main 'researcher' 'sonnet'
+    Write-DispFile $main '.claude/vendors/roles/general-purpose.md' "# Role: framework implementer`nROLE-BODY-MARKER general-purpose`n`n## Skills`n- ``agent-protocol```n"
+    Write-DispFile $main '.agents/skills/agent-protocol/SKILL.md' "---`nname: agent-protocol`ndescription: fixture`n---`n"
+    git -C $main add -A 2>&1 | Out-Null
+    git -C $main commit -q -m 'fixture' 2>&1 | Out-Null
+    $cfg = Get-Content -Raw -LiteralPath (Join-Path $layer 'vendors/vendors.json') | ConvertFrom-Json -AsHashtable
+    $cfg.vendors.codex.exe = $dispShim
+    $cfg.vendors.codex.read_deny.principal = 'ANONYMOUS LOGON'
+    $cfg.test_exes = @($cfg.test_exes) + 'cmd'
+    if ($Patch) { & $Patch $cfg }
+    Write-DispFile $main '.claude/vendors/vendors.json' ($cfg | ConvertTo-Json -Depth 12)
+    Copy-Item -LiteralPath (Join-Path $layer 'vendors/envelope.schema.json') -Destination (Join-Path $main '.claude/vendors/envelope.schema.json')
+    Write-DispFile $main '.claude/tools/vendor-sync.ps1' "param([string]`$Root, [string]`$LayerRoot, [switch]`$Check, [switch]`$DryRun)`nif (`$env:FAKE_VSYNC_EXIT -and `$env:FAKE_VSYNC_EXIT -ne '0') { 'STALE AGENTS.md: hand-edited'; exit [int]`$env:FAKE_VSYNC_EXIT }`nexit 0`n"
+    $full = [IO.Path]::GetFullPath((Get-DispGit $main @('rev-parse', '--show-toplevel')))
+    return [pscustomobject]@{ Main = $main; Full = $full.TrimEnd('\', '/') }
+}
+
+# A lane worktree of $Fx at its HEAD; returns { Path; Sha }.
+function New-DispWt($Fx, [string]$TaskName) {
+    $out = Join-Output (& $shell -NoProfile -File $dispLane -New -Slug s -Task $TaskName -Attempt 1 -Base HEAD -Repo $Fx.Main 2>&1)
+    return [pscustomobject]@{
+        Path = [regex]::Match($out, '(?m)^Worktree: (.+?)\s*$').Groups[1].Value
+        Sha  = [regex]::Match($out, '(?m)^Base: ([0-9a-f]+)\s*$').Groups[1].Value
+    }
+}
+
+# A brief file under <main>/.workflow/briefs/; $Set overrides markers (a $null value drops the marker).
+function New-DispBrief($Fx, $Wt, [hashtable]$Set, [string[]]$Extra) {
+    $m = [ordered]@{
+        'Feature' = '.workflow/features/s.md'; 'Vendor' = 'codex'; 'Role' = 'csharp-engineer'; 'Step' = 'serial'
+        'Worktree' = $Wt.Path; 'Base' = $Wt.Sha; 'Attempt' = '1/4'; 'Size' = 'M'; 'Risk flag' = 'no'; 'Files-in-scope' = 'src/'
+    }
+    if ($Set) { foreach ($k in $Set.Keys) { if ($null -eq $Set[$k]) { $m.Remove($k) } else { $m[$k] = $Set[$k] } } }
+    $lines = @('# Brief', 'Goal: change the core rule.') + @(foreach ($k in $m.Keys) { "${k}: $($m[$k])" }) + @($Extra | Where-Object { $_ })
+    $p = Join-Path $Fx.Main ('.workflow/briefs/s/brief-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.md')
+    Write-DispFile $Fx.Main ('.workflow/briefs/s/' + (Split-Path $p -Leaf)) (($lines -join "`n") + "`n")
+    return $p
+}
+
+function New-DispJson($Value) {
+    $p = Join-Path $tmp ('disp-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+    [IO.File]::WriteAllText($p, (ConvertTo-Json -InputObject $Value -Depth 8), $dispUtf8)
+    return $p
+}
+function New-DispEnvelope([hashtable]$Set, [string[]]$Drop) {
+    $e = [ordered]@{
+        status = 'Done'; summary = 'fake worker change'; changed = @(); verified = @(); not_verified = @(); attempts = '1/4'
+        assumptions = @(); limitations = @(); out_of_scope = @(); fixes = @(); needs_main_gd = 'none'; next = 'none'; infeasible = 'none'; extras = @()
+    }
+    if ($Set) { foreach ($k in $Set.Keys) { $e[$k] = $Set[$k] } }
+    foreach ($k in @($Drop)) { if ($k) { $e.Remove($k) } }
+    return New-DispJson $e
+}
+
+# Runs the dispatcher as a child in $Cwd with a temp home and only the given FAKE_* variables. Returns { Code; Text; Err }.
+function Invoke-Disp([string]$Cwd, [string[]]$ToolArgs, [hashtable]$EnvSet, [int]$TimeoutSec = 300) {
+    $psi = [Diagnostics.ProcessStartInfo]::new($shell)
+    foreach ($a in @('-NoProfile', '-NonInteractive', '-File', $dispTool) + $ToolArgs) { $psi.ArgumentList.Add([string]$a) }
+    $psi.WorkingDirectory = $Cwd
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $dispUtf8
+    $psi.StandardErrorEncoding = $dispUtf8
+    foreach ($k in @($psi.Environment.Keys)) { if ($k -like 'FAKE_*') { [void]$psi.Environment.Remove($k) } }
+    $psi.Environment['USERPROFILE'] = $dispHome
+    $psi.Environment['HOME'] = $dispHome
+    if ($EnvSet) { foreach ($k in $EnvSet.Keys) { $psi.Environment[$k] = [string]$EnvSet[$k] } }
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill($true) } catch { } ; return [pscustomobject]@{ Code = -1; Text = 'TIMEOUT'; Err = '' } }
+    $p.WaitForExit()
+    return [pscustomobject]@{ Code = $p.ExitCode; Text = $o.Result; Err = $e.Result }
+}
+
+function Invoke-DispRun($Fx, $Wt, [hashtable]$Set, [string[]]$Extra, [hashtable]$EnvSet, [string]$Wait = '120') {
+    $bp = New-DispBrief $Fx $Wt $Set $Extra
+    return (Invoke-Disp $Fx.Main @('-BriefFile', $bp, '-MaxWaitSec', $Wait) $EnvSet)
+}
+
+function Get-DispField([string]$Text, [string]$Label) {
+    $m = [regex]::Match($Text, '(?m)^' + [regex]::Escape($Label) + ': (.*?)\r?$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+function Get-DispRecords([string]$Dir, [string]$Kind) {
+    if (-not (Test-Path -LiteralPath $Dir)) { return @() }
+    return @(Get-ChildItem -LiteralPath $Dir -Filter "*-$Kind.argv.json" | Sort-Object Name | ForEach-Object {
+            $stdin = $_.FullName -replace '\.argv\.json$', '.stdin.txt'
+            [pscustomobject]@{
+                Argv  = @(Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json)
+                Stdin = $(if (Test-Path -LiteralPath $stdin) { [IO.File]::ReadAllText($stdin, $dispUtf8) } else { $null })
+                Pid   = [int](Get-Content -Raw -LiteralPath ($_.FullName -replace '\.argv\.json$', '.pid'))
+            }
+        })
+}
+function New-DispRec([string]$Name) { return (Join-Path $tmp "disp-rec-$Name") }
+function Read-DispStatus($Fx) {
+    $p = Join-Path $Fx.Main '.workflow/vendor-status.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    return (Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable -DateKind String)
+}
+function Test-DispSubsequence([object[]]$Hay, [object[]]$Needle) {
+    for ($i = 0; $i -le $Hay.Count - $Needle.Count; $i++) {
+        $ok = $true
+        for ($j = 0; $j -lt $Needle.Count; $j++) { if ([string]$Hay[$i + $j] -cne [string]$Needle[$j]) { $ok = $false; break } }
+        if ($ok) { return $true }
+    }
+    return $false
+}
+function Get-DispArgAfter([object[]]$Argv, [string]$Name) {
+    $i = [Array]::IndexOf([object[]]$Argv, $Name)
+    if ($i -ge 0 -and $i -lt $Argv.Count - 1) { return [string]$Argv[$i + 1] }
+    return $null
+}
+function Get-DispRunDir([string]$Text) {
+    $ev = Get-DispField $Text 'Envelope-file'
+    if (-not $ev -or $ev -eq 'none') { return $null }
+    return (Split-Path $ev -Parent)
+}
+
+$realCfg = Get-Content -Raw -LiteralPath (Join-Path $layer 'vendors/vendors.json') | ConvertFrom-Json -AsHashtable
+$fileJson = { param($Files) New-DispJson @($Files) }
+
+# =================================================================================================================
+$std = New-DispMain 'std' $null
+
+# ---- VS-DISP-RENDER (AC12) + test re-run under codex sandbox ---------------------------------------------------
+$wt = New-DispWt $std 'render'
+$rec = New-DispRec 'render'
+$thread = [guid]::NewGuid().ToString()
+$envJson = New-DispEnvelope @{
+    summary = 'Added X.'; changed = @(@{ path = 'src/Core.cs'; what = 'adds X' }); verified = @(@{ check = 'Suite'; result = 'pass - 3/3' })
+    extras = @(@{ label = 'Repro'; text = 'BUG-0001 gone' })
+}
+$files = & $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int X; }`n" })
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["cmd","/c","exit 0"]' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_ENVELOPE = $envJson; FAKE_CODEX_FILES = $files; FAKE_CODEX_THREAD = $thread }
+Check 'VS-DISP-RENDER exit 0' $r.Code 0
+Check 'VS-DISP-RENDER Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+$labels = @(foreach ($l in ($r.Text.TrimEnd() -split "`n")) { if ($l.StartsWith('- ')) { '-' } else { ($l -split ':', 2)[0] } })
+$expect = 'Status', 'Summary', 'Changed', '-', 'Verified', 'Attempts', 'Assumptions', 'Limitations', 'Out of scope', 'Fixes', 'Needs main GD', 'Next', 'Repro', 'Vendor', 'Model', 'Session', 'Events', 'Envelope-file', 'Next-vendor', 'Refused'
+Check 'VS-DISP-RENDER every field in order, then Vendor..Refused' ($labels -join '|') ($expect -join '|')
+Check 'VS-DISP-RENDER Changed line' ($r.Text -match '(?m)^- src/Core\.cs: adds X\r?$') $true
+Check 'VS-DISP-RENDER Summary' (Get-DispField $r.Text 'Summary') 'Added X.'
+Check 'VS-DISP-RENDER Repro extra' (Get-DispField $r.Text 'Repro') 'BUG-0001 gone'
+Check 'VS-DISP-RENDER Vendor: codex' (Get-DispField $r.Text 'Vendor') 'codex'
+Check 'VS-DISP-RENDER Model from the sonnet tier' (Get-DispField $r.Text 'Model') 'gpt-6.2-sol/medium'
+Check 'VS-DISP-RENDER Session = thread.started id' (Get-DispField $r.Text 'Session') $thread
+Check 'VS-DISP-RENDER Next-vendor none' (Get-DispField $r.Text 'Next-vendor') 'none'
+Check 'VS-DISP-RENDER Refused none' (Get-DispField $r.Text 'Refused') 'none'
+$runDir = Get-DispRunDir $r.Text
+Check 'VS-DISP-RENDER Events file exists' (Test-Path -LiteralPath (Get-DispField $r.Text 'Events')) $true
+Check 'VS-DISP-RENDER Envelope-file equals stdout' ([IO.File]::ReadAllText((Get-DispField $r.Text 'Envelope-file')).TrimEnd() -eq $r.Text.TrimEnd()) $true
+Check 'VS-DISP-RENDER run folder under evidence/s/attempt-1/csharp-engineer-codex-<runId>' (($runDir -replace '\\', '/') -match '/\.workflow/evidence/s/attempt-1/csharp-engineer-codex-[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') $true
+$runId = ((Split-Path $runDir -Leaf) -replace '^csharp-engineer-codex-', '')
+$ptr = Join-Path $std.Main ".workflow/runs/$runId"
+Check 'VS-DISP-RENDER .workflow/runs/<runId> points at the run folder' ((Test-Path -LiteralPath $ptr) -and ([IO.File]::ReadAllText($ptr).Trim() -eq $runDir)) $true
+Check 'VS-DISP-RENDER test re-run passed' ($r.Text -match 'dispatcher test re-run \(codex sandbox\): pass') $true
+$sb = @(Get-DispRecords $rec 'sandbox')
+$sbOk = $sb.Count -eq 1 -and (Get-DispArgAfter $sb[0].Argv '-P') -eq 'fwworker' -and [IO.Path]::GetFullPath((Get-DispArgAfter $sb[0].Argv '-C')) -eq [IO.Path]::GetFullPath($wt.Path) -and
+    ([string]$sb[0].Argv[[Array]::IndexOf([object[]]$sb[0].Argv, '--') + 1]) -match '(?i)^[a-z]:\\.*cmd\.exe$'
+Check 'VS-DISP-RENDER re-run under codex sandbox -P fwworker -C <wt> -- <absolute exe>' $sbOk $true
+Check 'VS-DISP-RENDER .tmp-codex removed' (Test-Path -LiteralPath (Join-Path $wt.Path '.tmp-codex')) $false
+Check 'VS-DISP-RENDER worktree change left in place (not applied)' ((Get-DispGit $std.Main @('status', '--porcelain', '--', 'src')) -eq '') $true
+
+# ---- VS-DISP-INVALID-{field,enum,json} (AC12) ------------------------------------------------------------------
+foreach ($case in @(
+        @{ Name = 'field'; Env = @{ FAKE_CODEX_ENVELOPE = (New-DispEnvelope $null @('summary')) } },
+        @{ Name = 'enum'; Env = @{ FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ status = 'Finished' }) } },
+        @{ Name = 'json'; Env = @{ FAKE_CODEX_MODE = 'invalid-json' } })) {
+    $wt = New-DispWt $std "inv-$($case.Name)"
+    $r = Invoke-DispRun $std $wt $null $null $case.Env
+    Check "VS-DISP-INVALID-$($case.Name) Status: Failed" (Get-DispField $r.Text 'Status') 'Failed'
+    Check "VS-DISP-INVALID-$($case.Name) Summary" (Get-DispField $r.Text 'Summary') 'worker returned no valid envelope'
+}
+
+# ---- VS-DISP-MISMATCH, VS-DISP-TESTFAIL, VS-DISP-SCOPE (AC13) ---------------------------------------------------
+$wt = New-DispWt $std 'mismatch'
+$r = Invoke-DispRun $std $wt $null $null @{
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = 'src/Core.cs'; what = 'claimed' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/B.cs'; text = "class B { }`n" }))
+}
+Check 'VS-DISP-MISMATCH Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
+Check 'VS-DISP-MISMATCH names claimed-not-changed' ($r.Text -match 'claimed but not changed: src/Core\.cs') $true
+Check 'VS-DISP-MISMATCH names changed-not-claimed' ($r.Text -match 'changed but not claimed: src/B\.cs') $true
+
+$wt = New-DispWt $std 'testfail'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["cmd","/c","exit 3"]' } $null @{
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = 'src/Core.cs'; what = 'x' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int Y; }`n" }))
+}
+Check 'VS-DISP-TESTFAIL Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
+Check 'VS-DISP-TESTFAIL names exit 3' ($r.Text -match 'test re-run \(codex sandbox\): fail - exit 3') $true
+$log = [regex]::Match($r.Text, 'fail - exit 3, log (\S+?test\.log)').Groups[1].Value
+Check 'VS-DISP-TESTFAIL names an existing test.log' ([bool]$log -and (Test-Path -LiteralPath $log)) $true
+
+$wt = New-DispWt $std 'scope'
+$r = Invoke-DispRun $std $wt $null $null @{
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = 'docs/x.md'; what = 'doc' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'docs/x.md'; text = "doc`n" }))
+}
+Check 'VS-DISP-SCOPE Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
+Check 'VS-DISP-SCOPE names the path outside Files-in-scope' ($r.Text -match 'Files-in-scope: fail - outside: docs/x\.md') $true
+
+# ---- VS-DISP-PROTECTED-{workflow,claude,inscope,generated} (AC14) ----------------------------------------------
+$prot = @(
+    @{ Name = 'workflow'; Path = '.workflow/x'; Scope = 'src/, .workflow/'; Expect = 'Failed' },
+    @{ Name = 'claude'; Path = '.claude/rules/x.md'; Scope = 'src/'; Expect = 'Failed' },
+    @{ Name = 'inscope'; Path = '.claude/rules/x.md'; Scope = 'src/, .claude/rules/x.md'; Expect = 'Done' },
+    @{ Name = 'generated'; Path = 'AGENTS.md'; Scope = 'src/, AGENTS.md'; Expect = 'Failed' })
+foreach ($c in $prot) {
+    $wt = New-DispWt $std "prot-$($c.Name)"
+    $r = Invoke-DispRun $std $wt @{ 'Files-in-scope' = $c.Scope } $null @{
+        FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = $c.Path; what = 'x' }) })
+        FAKE_CODEX_FILES = (& $fileJson @(@{ path = $c.Path; text = "x`n" }))
+    }
+    Check "VS-DISP-PROTECTED-$($c.Name) Status: $($c.Expect)" (Get-DispField $r.Text 'Status') $c.Expect
+    if ($c.Expect -eq 'Failed') {
+        Check "VS-DISP-PROTECTED-$($c.Name) Refused: $($c.Path)" ($r.Text -match ('(?m)^Refused: ' + [regex]::Escape($c.Path) + ' - ')) $true
+        Check "VS-DISP-PROTECTED-$($c.Name) partial.patch saved" (Test-Path -LiteralPath (Join-Path (Get-DispRunDir $r.Text) 'partial.patch')) $true
+        Check "VS-DISP-PROTECTED-$($c.Name) worktree left as is" (Test-Path -LiteralPath (Join-Path $wt.Path $c.Path)) $true
+    }
+}
+
+# ---- VS-DISP-SECRET-{tracked,untracked} (AC8c), VS-DISP-PRECEDENCE (AC34 table: row 3 before row 4) ------------
+foreach ($c in @(@{ Name = 'tracked'; Path = 'src/Core.cs' }, @{ Name = 'untracked'; Path = 'src/New.cs' })) {
+    $wt = New-DispWt $std "secret-$($c.Name)"
+    $r = Invoke-DispRun $std $wt $null $null @{
+        FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = $c.Path; what = 'x' }) })
+        FAKE_CODEX_FILES = (& $fileJson @(@{ path = $c.Path; text = "class C { string k = `"$fakeKey`"; }`n" }))
+    }
+    Check "VS-DISP-SECRET-$($c.Name) Status: Failed" (Get-DispField $r.Text 'Status') 'Failed'
+    Check "VS-DISP-SECRET-$($c.Name) Refused names the file" ($r.Text -match ('(?m)^Refused: secret in ' + [regex]::Escape($c.Path))) $true
+    Check "VS-DISP-SECRET-$($c.Name) redacted sample only" ($r.Text.Contains($fakeKey)) $false
+}
+$wt = New-DispWt $std 'precedence'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_MODE = 'limit'; FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/P.cs'; text = "k=`"$fakeKey`"`n" })) }
+Check 'VS-DISP-PRECEDENCE secret beats limit: Failed' (Get-DispField $r.Text 'Status') 'Failed'
+Check 'VS-DISP-PRECEDENCE vendor status untouched' ($null -eq (Read-DispStatus $std)) $true
+
+# ---- VS-DISP-BRIEF-SECRET (AC8f) -------------------------------------------------------------------------------
+$wt = New-DispWt $std 'briefsecret'
+$rec = New-DispRec 'briefsecret'
+$r = Invoke-DispRun $std $wt $null @("Context: the key is $fakeKey") @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-BRIEF-SECRET Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-BRIEF-SECRET Refused: secret in brief' ($r.Text -match '(?m)^Refused: secret in brief: ') $true
+Check 'VS-DISP-BRIEF-SECRET codex never started' (@(Get-DispRecords $rec 'exec').Count) 0
+Check 'VS-DISP-BRIEF-SECRET redacted sample only' ($r.Text.Contains($fakeKey)) $false
+
+# ---- VS-DISP-ARGV (AC21, P-cfg, D-015..D-017) + read-deny ACE lost ----------------------------------------------
+$homeDeny = Join-Path $tmp 'disp-home-deny'
+New-Item -ItemType Directory -Force (Join-Path $homeDeny '.ssh'), (Join-Path $homeDeny '.aws') | Out-Null
+$wt = New-DispWt $std 'argv'
+$rec = New-DispRec 'argv'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; USERPROFILE = $homeDeny; HOME = $homeDeny }
+$ex = @(Get-DispRecords $rec 'exec')
+Check 'VS-DISP-ARGV codex started once' $ex.Count 1
+$a = @(if ($ex.Count) { $ex[0].Argv })
+$runDir = Get-DispRunDir $r.Text
+$trust = "projects={'" + $std.Full.ToLowerInvariant() + "'={trust_level='trusted'}}"
+$denyEntry = "'" + [IO.Path]::GetFullPath((Join-Path $homeDeny '.ssh')) + "'='deny'"
+$perm = @($a | Where-Object { ([string]$_).StartsWith('permissions.fwworker=') })
+Check 'VS-DISP-ARGV argv[0] exec' ([string]$a[0]) 'exec'
+Check 'VS-DISP-ARGV --json' ($a -ccontains '--json') $true
+Check 'VS-DISP-ARGV --cd <worktree>' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '--cd')) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-ARGV -m <tier model>' (Get-DispArgAfter $a '-m') 'gpt-6.2-sol'
+Check 'VS-DISP-ARGV -c model_reasoning_effort=medium' (Test-DispSubsequence $a @('-c', 'model_reasoning_effort=medium')) $true
+Check 'VS-DISP-ARGV --output-schema <main>/.claude/vendors/envelope.schema.json' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '--output-schema')) -eq [IO.Path]::GetFullPath((Join-Path $std.Full '.claude/vendors/envelope.schema.json'))) $true
+Check 'VS-DISP-ARGV -o <run>/result.json' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '-o')) -eq [IO.Path]::GetFullPath((Join-Path $runDir 'result.json'))) $true
+Check 'VS-DISP-ARGV every vendors.json exec_args flag, in order' (Test-DispSubsequence $a @($realCfg.vendors.codex.exec_args)) $true
+foreach ($flag in @('--ignore-user-config', 'apps', 'plugins', 'memories', 'image_generation', 'web_search="disabled"')) {
+    Check "VS-DISP-ARGV holds $flag" ($a -ccontains $flag) $true
+}
+foreach ($d in 'apps', 'plugins', 'memories', 'image_generation') { Check "VS-DISP-ARGV --disable $d" (Test-DispSubsequence $a @('--disable', $d)) $true }
+Check 'VS-DISP-ARGV read-deny permissions profile (existing paths only)' ($perm.Count -eq 1 -and $perm[0].Contains($denyEntry) -and $perm[0].Contains("extends=':workspace'") -and $perm[0].Contains('.aws') -and -not $perm[0].Contains('.gnupg')) $true
+Check 'VS-DISP-ARGV -c default_permissions="fwworker"' (Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) $true
+Check 'VS-DISP-ARGV no --sandbox with the deny profile' ($a -ccontains '--sandbox') $false
+Check 'VS-DISP-ARGV inline project trust for the main checkout' (Test-DispSubsequence $a @('-c', $trust)) $true
+Check 'VS-DISP-ARGV --dangerously-bypass-hook-trust' ($a -ccontains '--dangerously-bypass-hook-trust') $true
+Check 'VS-DISP-ARGV last element - (prompt on stdin)' ([string]$a[-1]) '-'
+Check 'VS-DISP-ACE-lost Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
+Check 'VS-DISP-ACE-lost names the path' ($r.Text -match 'read-deny ACE lost on .*\.ssh') $true
+
+# A deny ACE present after the run passes (the fake adds one for the Anonymous Logon SID; the fixture's principal).
+$homeAce = Join-Path $tmp 'disp-home-ace'
+New-Item -ItemType Directory -Force (Join-Path $homeAce '.ssh') | Out-Null
+$wt = New-DispWt $std 'ace'
+$r = Invoke-DispRun $std $wt $null $null @{ USERPROFILE = $homeAce; HOME = $homeAce; FAKE_CODEX_ACE = (Join-Path $homeAce '.ssh') }
+Check 'VS-DISP-ACE-kept Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-ACE-kept Verified names the ACE check' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 1 path') $true
+
+# ---- VS-DISP-RESUME (AC36) -------------------------------------------------------------------------------------
+$wt = New-DispWt $std 'resume'
+$rec = New-DispRec 'resume'
+$sid = [guid]::NewGuid().ToString()
+$r = Invoke-DispRun $std $wt @{ 'Resume-session' = $sid; 'Attempt' = '2/4' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_THREAD = $sid }
+$ex = @(Get-DispRecords $rec 'exec')
+$a = @(if ($ex.Count) { $ex[0].Argv })
+Check 'VS-DISP-RESUME argv starts exec resume <id>' ((@($a | Select-Object -First 3)) -join ' ') "exec resume $sid"
+Check 'VS-DISP-RESUME same exec_args flags' (Test-DispSubsequence $a @($realCfg.vendors.codex.exec_args)) $true
+Check 'VS-DISP-RESUME --ignore-user-config' ($a -ccontains '--ignore-user-config') $true
+Check 'VS-DISP-RESUME deny profile and trust' ((Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) -and ($a -ccontains '--dangerously-bypass-hook-trust')) $true
+Check 'VS-DISP-RESUME --cd the new worktree' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '--cd')) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-RESUME Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+
+# ---- VS-DISP-HOOKTRUST (D-015): stale generated hooks -> no start ----------------------------------------------
+$wt = New-DispWt $std 'hooktrust'
+$rec = New-DispRec 'hooktrust'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_VSYNC_EXIT = '1' }
+Check 'VS-DISP-HOOKTRUST Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-HOOKTRUST Refused names vendor-sync -Check' ($r.Text -match '(?m)^Refused: hook trust: vendor-sync\.ps1 -Check exited 1') $true
+Check 'VS-DISP-HOOKTRUST codex never started' (@(Get-DispRecords $rec 'exec').Count) 0
+
+# ---- VS-DISP-STDIN (AC21) + VS-DISP-NOMIRROR (AC29) -------------------------------------------------------------
+$wt = New-DispWt $std 'stdin'
+$rec = New-DispRec 'stdin'
+$r = Invoke-DispRun $std $wt $null @('Note: "; rm -rf x') @{ FAKE_CODEX_RECORD = $rec }
+$ex = @(Get-DispRecords $rec 'exec')
+$stdin = if ($ex.Count) { [string]$ex[0].Stdin } else { '' }
+Check 'VS-DISP-STDIN brief value arrives literal on stdin' ($stdin.Contains('Note: "; rm -rf x')) $true
+Check 'VS-DISP-STDIN no argv element carries brief text' ($ex.Count -eq 1 -and @($ex[0].Argv | Where-Object { ([string]$_).Contains('rm -rf') }).Count -eq 0) $true
+Check 'VS-DISP-STDIN prompt holds the role body' ($stdin.Contains('ROLE-BODY-MARKER csharp-engineer')) $true
+Check 'VS-DISP-STDIN prompt lists the exported skill' ($stdin.Contains('.agents/skills/agent-protocol/SKILL.md')) $true
+Check 'VS-DISP-STDIN unexported skill not listed' ($stdin.Contains('csharp-standards/SKILL.md')) $false
+Check 'VS-DISP-NOMIRROR worker status kept (Done)' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-NOMIRROR Not verified line' ($r.Text.Contains("Not verified: no Test-command $dispEm verified by the main-session check after apply")) $true
+Check 'VS-DISP-NOMIRROR no re-run' (@(Get-DispRecords $rec 'sandbox').Count) 0
+
+# ---- VS-DISP-FIX (AC30) ----------------------------------------------------------------------------------------
+$wt = New-DispWt $std 'fix'
+$r = Invoke-DispRun $std $wt @{ 'Feature' = $null; 'Bug' = 'BUG-0042'; 'Step' = 'fix' } $null @{ FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ fixes = @('BUG-0042') }) }
+Check 'VS-DISP-FIX Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-FIX evidence under bug-<n>/attempt-1' (((Get-DispField $r.Text 'Events') -replace '\\', '/') -match '/\.workflow/evidence/bug-0042/attempt-1/csharp-engineer-codex-') $true
+Check 'VS-DISP-FIX Fixes: BUG-0042' (Get-DispField $r.Text 'Fixes') 'BUG-0042'
+
+# ---- VS-DISP-MODEL (AC16) --------------------------------------------------------------------------------------
+$wt = New-DispWt $std 'model'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_MODE = 'model' }
+Check 'VS-DISP-MODEL Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-MODEL Summary: model retired: <id>' (Get-DispField $r.Text 'Summary') 'model retired: gpt-6.2-sol'
+Check 'VS-DISP-MODEL Next: main GD edits vendors.json' (Get-DispField $r.Text 'Next') 'main GD edits .claude/vendors/vendors.json'
+Check 'VS-DISP-MODEL vendor status unchanged' ($null -eq (Read-DispStatus $std)) $true
+Check 'VS-DISP-MODEL no other model: Next-vendor none' (Get-DispField $r.Text 'Next-vendor') 'none'
+
+# ---- VS-DISP-LOGIN (P-u) ---------------------------------------------------------------------------------------
+$wt = New-DispWt $std 'login'
+$rec = New-DispRec 'login'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_LOGIN = 'out' }
+Check 'VS-DISP-LOGIN Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-LOGIN Needs main GD: run codex login' (Get-DispField $r.Text 'Needs main GD') 'run codex login'
+Check 'VS-DISP-LOGIN codex exec never started' (@(Get-DispRecords $rec 'exec').Count) 0
+Check 'VS-DISP-LOGIN login status was asked' (@(Get-DispRecords $rec 'login').Count) 1
+
+# ---- VS-DISP-REFUSE-* (AC17) -----------------------------------------------------------------------------------
+$other = New-Repo (Join-Path $tmp 'disp-other')
+Write-DispFile $other 'a.txt' "a`n"
+git -C $other add -A 2>&1 | Out-Null
+git -C $other commit -q -m 'other' 2>&1 | Out-Null
+$otherWt = Join-Path $other '.claude/worktrees/o'
+git -C $other worktree add -q -b lane/o $otherWt 2>&1 | Out-Null
+$refuse = @(
+    @{ Name = 'role'; Set = @{ 'Role' = 'researcher' }; Pattern = 'not enabled for codex'; NextVendor = 'claude' },
+    @{ Name = 'role-unknown'; Set = @{ 'Role' = 'playtest-tester' }; Pattern = 'not in vendors\.json roles'; NextVendor = 'claude' },
+    @{ Name = 'gate'; Set = @{ 'Role' = 'code-reviewer' }; Pattern = 'gate agent code-reviewer'; NextVendor = 'claude' },
+    @{ Name = 'risk'; Set = @{ 'Role' = 'backend-engineer'; 'Risk flag' = 'yes' }; Pattern = 'risk flag keeps backend-engineer on claude'; NextVendor = 'claude' },
+    @{ Name = 'netcodeL'; Set = @{ 'Role' = 'netcode-engineer'; 'Size' = 'L' }; Pattern = 'netcode-engineer at Size L stays on claude'; NextVendor = 'claude' },
+    @{ Name = 'worktree-main'; Set = @{ 'Worktree' = $std.Full }; Pattern = 'is a main checkout, not a linked worktree'; NextVendor = 'none' },
+    @{ Name = 'worktree-other'; Set = @{ 'Worktree' = $otherWt }; Pattern = 'is not a linked worktree of'; NextVendor = 'none' })
+foreach ($c in $refuse) {
+    $wt = New-DispWt $std "ref-$($c.Name)"
+    $rec = New-DispRec "ref-$($c.Name)"
+    $r = Invoke-DispRun $std $wt $c.Set $null @{ FAKE_CODEX_RECORD = $rec }
+    Check "VS-DISP-REFUSE-$($c.Name) Status: Blocked" (Get-DispField $r.Text 'Status') 'Blocked'
+    Check "VS-DISP-REFUSE-$($c.Name) Refused line" ($r.Text -match ('(?m)^Refused: .*' + $c.Pattern)) $true
+    Check "VS-DISP-REFUSE-$($c.Name) codex never started" (@(Get-DispRecords $rec 'exec').Count + @(Get-DispRecords $rec 'login').Count) 0
+    Check "VS-DISP-REFUSE-$($c.Name) Next-vendor" (Get-DispField $r.Text 'Next-vendor') $c.NextVendor
+}
+# Base: the worktree HEAD moved past Base.
+$wt = New-DispWt $std 'ref-base'
+git -C $wt.Path commit -q --allow-empty -m 'moved' 2>&1 | Out-Null
+$rec = New-DispRec 'ref-base'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-REFUSE-base Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-REFUSE-base Refused: HEAD is not Base' ($r.Text -match '(?m)^Refused: worktree HEAD [0-9a-f]+ is not Base') $true
+Check 'VS-DISP-REFUSE-base codex never started' (@(Get-DispRecords $rec 'exec').Count) 0
+# Dirty on attempt 1, then the same with Partial state from.
+$wt = New-DispWt $std 'ref-dirty'
+Write-DispFile $wt.Path 'src/Partial.cs' "class Partial { }`n"
+$rec = New-DispRec 'ref-dirty'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-REFUSE-dirty Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-REFUSE-dirty Refused names the dirty path' ($r.Text -match "(?m)^Refused: worktree is dirty on attempt 1 without 'Partial state from': src/Partial\.cs") $true
+Check 'VS-DISP-REFUSE-dirty codex never started' (@(Get-DispRecords $rec 'exec').Count) 0
+$r = Invoke-DispRun $std $wt $null @('Partial state from codex: src/Partial.cs - review before building on it') @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-REFUSE-dirty with Partial state from: runs, Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-REFUSE-dirty with Partial state from: earlier change not counted' ($r.Text -match 'changed vs git status: pass \(0 path') $true
+# Ignored secret-path files. Main checkout (D-020): no refusal, the file is read-denied for the run (a file entry,
+# and its DENY ACE is checked after the run). Worktree: still refused.
+$envFile = Join-Path $std.Full '.env'
+Write-DispFile $std.Main '.env' "NAME=value`n"
+$wt = New-DispWt $std 'ref-secretfile'
+$rec = New-DispRec 'ref-secretfile'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_ACE = $envFile }
+$ex = @(Get-DispRecords $rec 'exec')
+$a = @(if ($ex.Count) { $ex[0].Argv })
+Remove-Item -LiteralPath $envFile -Force
+Check 'VS-DISP-REFUSE-secretfile main: not refused, runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-REFUSE-secretfile main: .env is a read-deny file entry' (@($a | Where-Object { ([string]$_).StartsWith('permissions.fwworker=') -and ([string]$_).Contains("'$envFile'='deny'") }).Count) 1
+Check 'VS-DISP-REFUSE-secretfile main: its ACE is checked' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 1 path') $true
+$wt = New-DispWt $std 'ref-secretfile-wt'
+Write-DispFile $wt.Path 'keys/release.keystore' 'binary'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-REFUSE-secretfile worktree: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-REFUSE-secretfile worktree: Refused names the keystore' ($r.Text -match '(?m)^Refused: ignored secret-path file in the worktree: keys/release\.keystore') $true
+Check 'VS-DISP-REFUSE-secretfile worktree: codex never started' (@(Get-DispRecords $rec 'exec').Count) 1
+
+# ---- VS-DISP-DENY-MAIN (D-020): a Unity-like main checkout -> exact deny argv, ACE checked on every entry --------
+$uni = New-DispMain 'unity' $null
+foreach ($rel in 'Library/ArtifactDB', 'Temp/UnityLockfile', 'Logs/Editor.log', 'UserSettings/EditorUserSettings.asset') { Write-DispFile $uni.Main $rel "cache`n" }
+Write-DispFile $uni.Main '.env' "NAME=value`n"
+$wt = New-DispWt $uni 'denymain'
+$rec = New-DispRec 'denymain'
+$denyFull = @(foreach ($rel in 'Library', 'Temp', 'Logs', 'UserSettings', '.env') { Join-Path $uni.Full $rel })
+$r = Invoke-DispRun $uni $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_ACE = ($denyFull -join ';') }
+$ex = @(Get-DispRecords $rec 'exec')
+$a = @(if ($ex.Count) { $ex[0].Argv })
+$expectPerm = "permissions.fwworker={extends=':workspace', filesystem={" + (@($denyFull | ForEach-Object { "'$_'='deny'" }) -join ', ') + '}}'
+Check 'VS-DISP-DENY-MAIN not refused: codex started' $ex.Count 1
+Check 'VS-DISP-DENY-MAIN exact deny argv: -c <profile with the 4 cache folders and .env>' (Test-DispSubsequence $a @('-c', $expectPerm)) $true
+Check 'VS-DISP-DENY-MAIN -c default_permissions="fwworker"' (Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) $true
+Check 'VS-DISP-DENY-MAIN no --sandbox' ($a -ccontains '--sandbox') $false
+Check 'VS-DISP-DENY-MAIN Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-DENY-MAIN ACE checked on all 5 entries' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 5 path') $true
+# The deny outlives a run (P4b); strip the fake's ACEs so the next run finds them lost.
+foreach ($p in $denyFull) { & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $p '/remove:d' '*S-1-5-7' | Out-Null }
+$wt = New-DispWt $uni 'denymain-lost'
+$r = Invoke-DispRun $uni $wt $null $null $null
+Check 'VS-DISP-DENY-MAIN a lost ACE on a main entry -> Partial naming it' ((Get-DispField $r.Text 'Status') -eq 'Partial' -and $r.Text -match 'read-deny ACE lost on .*Library') $true
+
+# ---- VS-DISP-READONLY: --sandbox read-only takes no deny, so a read-only run is refused while deny entries apply ---
+$ro = New-DispMain 'ro' { param($c) $c.roles['csharp-engineer'].sandbox = 'read-only' }
+$wt = New-DispWt $ro 'ro-clean'
+$rec = New-DispRec 'ro'
+$r = Invoke-DispRun $ro $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+$ex = @(Get-DispRecords $rec 'exec')
+$a = @(if ($ex.Count) { $ex[0].Argv })
+Check 'VS-DISP-READONLY no deny entry: --sandbox read-only' ((Test-DispSubsequence $a @('--sandbox', 'read-only')) -and -not @($a | Where-Object { ([string]$_).StartsWith('permissions.') }).Count) $true
+Write-DispFile $ro.Main 'Library/ArtifactDB' "cache`n"
+$wt = New-DispWt $ro 'ro-cache'
+$r = Invoke-DispRun $ro $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-READONLY with a main Editor cache: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-READONLY Refused names the read-only gap' ($r.Text -match '(?m)^Refused: read-only sandbox reads outside the worktree .*Library') $true
+Check 'VS-DISP-READONLY codex not started again' (@(Get-DispRecords $rec 'exec').Count) 1
+
+# ---- VS-DISP-PARALLEL: max_parallel live runs, then Blocked vendor busy (no attempt, no status change) ------------
+$par = New-DispMain 'par' { param($c) $c.vendors.codex.max_parallel = 1 }
+$wt1 = New-DispWt $par 'par1'
+$wt2 = New-DispWt $par 'par2'
+$rec = New-DispRec 'par'
+$r1 = Invoke-DispRun $par $wt1 $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_SLEEP = '10' } '0'
+$rid = [regex]::Match($r1.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
+Check 'VS-DISP-PARALLEL first run is live (exit 3)' $r1.Code 3
+$r2 = Invoke-DispRun $par $wt2 $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-PARALLEL second run: Blocked' (Get-DispField $r2.Text 'Status') 'Blocked'
+Check 'VS-DISP-PARALLEL Summary: vendor busy' (Get-DispField $r2.Text 'Summary') 'vendor busy: 1 codex run(s) live (max_parallel 1)'
+Check 'VS-DISP-PARALLEL names the live run' ($r2.Text -match "live runs: $rid") $true
+Check 'VS-DISP-PARALLEL no attempt counted' ((Get-DispField $r2.Text 'Attempts') -match '^0/4 - not counted \(vendor busy\)') $true
+Check 'VS-DISP-PARALLEL vendor status unchanged' ($null -eq (Read-DispStatus $par)) $true
+Check 'VS-DISP-PARALLEL codex started once' (@(Get-DispRecords $rec 'exec').Count) 1
+Check 'VS-DISP-PARALLEL no .tmp-codex left in the refused worktree' (Test-Path -LiteralPath (Join-Path $wt2.Path '.tmp-codex')) $false
+$ra = Invoke-Disp $par.Main @('-Attach', $rid, '-MaxWaitSec', '90') $null
+Check 'VS-DISP-PARALLEL first run completes (Done)' (Get-DispField $ra.Text 'Status') 'Done'
+$r3 = Invoke-DispRun $par $wt2 $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-PARALLEL slot free again: the dispatch runs (Done)' (Get-DispField $r3.Text 'Status') 'Done'
+
+# ---- VS-DISP-ATTACH (AC22) -------------------------------------------------------------------------------------
+$wt = New-DispWt $std 'attach'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_SLEEP = '6' } '1'
+$rid = [regex]::Match($r.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
+Check 'VS-DISP-ATTACH exit 3 while running' $r.Code 3
+Check 'VS-DISP-ATTACH prints Running: <runId>' ($rid -match '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') $true
+$r2 = Invoke-Disp $std.Main @('-Attach', $rid, '-MaxWaitSec', '90') $null
+Check 'VS-DISP-ATTACH -Attach returns the envelope (exit 0)' $r2.Code 0
+Check 'VS-DISP-ATTACH Status: Done' (Get-DispField $r2.Text 'Status') 'Done'
+$r3 = Invoke-Disp $std.Main @('-Attach', $rid, '-MaxWaitSec', '5') $null
+Check 'VS-DISP-ATTACH a second -Attach prints the same envelope' ($r3.Text -eq $r2.Text) $true
+Check 'VS-DISP-ATTACH unknown run id is a usage error (64)' (Invoke-Disp $std.Main @('-Attach', '20200101T000000-abcdef') $null).Code 64
+
+# ---- VS-DISP-TIMEOUT (AC22) ------------------------------------------------------------------------------------
+$tmo = New-DispMain 'tmo' { param($c) $c.vendors.codex.total_timeout_min = 0.05 }
+$wt = New-DispWt $tmo 'timeout'
+$rec = New-DispRec 'timeout'
+$r = Invoke-DispRun $tmo $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_SLEEP = '90' } '60'
+Check 'VS-DISP-TIMEOUT Status: Failed' (Get-DispField $r.Text 'Status') 'Failed'
+Check 'VS-DISP-TIMEOUT Summary: worker timed out' (Get-DispField $r.Text 'Summary') 'worker timed out'
+$ex = @(Get-DispRecords $rec 'exec')
+Check 'VS-DISP-TIMEOUT fake codex process killed' ($ex.Count -eq 1 -and -not (Get-Process -Id $ex[0].Pid -ErrorAction SilentlyContinue)) $true
+
+# ---- VS-DISP-LIMIT, VS-DISP-SKIP-EXHAUSTED, VS-DISP-RESET (AC15) -----------------------------------------------
+$lim = New-DispMain 'lim' $null
+$wt = New-DispWt $lim 'limit'
+$rec = New-DispRec 'limit'
+$r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_MODE = 'limit'; FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Partial.cs'; text = "class P { }`n" })) }
+$at = [DateTime]::Today.AddHours(15).AddMinutes(45)
+if ($at -le [DateTime]::Now) { $at = $at.AddDays(1) }
+$expectReset = ([DateTimeOffset]::new($at)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+$st = Read-DispStatus $lim
+Check 'VS-DISP-LIMIT Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
+Check 'VS-DISP-LIMIT Summary: vendor exhausted until <3:45 PM local>' (Get-DispField $r.Text 'Summary') "vendor exhausted until $expectReset"
+Check 'VS-DISP-LIMIT vendor-status codex exhausted' ([string]$st.vendors.codex.state) 'exhausted'
+Check 'VS-DISP-LIMIT vendor-status reset_at parsed from the message' ([string]$st.vendors.codex.reset_at) $expectReset
+Check 'VS-DISP-LIMIT Next-vendor: claude' (Get-DispField $r.Text 'Next-vendor') 'claude'
+Check 'VS-DISP-LIMIT partial.patch saved' (Test-Path -LiteralPath (Join-Path (Get-DispRunDir $r.Text) 'partial.patch')) $true
+Check 'VS-DISP-LIMIT Changed lists the partial file' ($r.Text -match '(?m)^- src/Partial\.cs: partial worker change') $true
+$wt = New-DispWt $lim 'skip'
+$r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-SKIP-EXHAUSTED Blocked before start' (Get-DispField $r.Text 'Summary') "vendor exhausted until $expectReset"
+Check 'VS-DISP-SKIP-EXHAUSTED codex not started again' (@(Get-DispRecords $rec 'exec').Count) 1
+$past = ([DateTimeOffset]::Now.AddMinutes(-1)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+Write-DispFile $lim.Main '.workflow/vendor-status.json' (@{ version = 1; vendors = @{ codex = @{ state = 'exhausted'; reset_at = $past; class = 'limit'; source = 'test' } } } | ConvertTo-Json -Depth 4)
+$wt = New-DispWt $lim 'reset'
+$r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-DISP-RESET after reset_at the dispatch runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RESET codex started' (@(Get-DispRecords $rec 'exec').Count) 2
+
+# ---- VS-DISP-UNAVAILABLE-{auth,network,server,start} (AC34) ----------------------------------------------------
+$unav = New-DispMain 'unav' $null
+foreach ($c in @(@{ Mode = 'unauth'; Class = 'auth'; Needs = 'run codex login' }, @{ Mode = 'network'; Class = 'network'; Needs = 'none' }, @{ Mode = 'server'; Class = 'server'; Needs = 'none' })) {
+    $wt = New-DispWt $unav "unav-$($c.Class)"
+    $r = Invoke-DispRun $unav $wt $null $null @{ FAKE_CODEX_MODE = $c.Mode }
+    $st = Read-DispStatus $unav
+    $resetT = [DateTimeOffset]::MinValue
+    $resetMin = if ($st -and [DateTimeOffset]::TryParse([string]$st.vendors.codex.reset_at, [ref]$resetT)) { ($resetT - [DateTimeOffset]::Now).TotalMinutes } else { -1 }
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) Status: Blocked" (Get-DispField $r.Text 'Status') 'Blocked'
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) Summary" (Get-DispField $r.Text 'Summary') "vendor unavailable: $($c.Class)"
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) state unavailable" ([string]$st.vendors.codex.state) 'unavailable'
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) reset_at = now + cooldown" ($resetMin -gt 55 -and $resetMin -le 61) $true
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) Next-vendor: claude" (Get-DispField $r.Text 'Next-vendor') 'claude'
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) Needs main GD" (Get-DispField $r.Text 'Needs main GD') $c.Needs
+    Check "VS-DISP-UNAVAILABLE-$($c.Class) no attempt counted" ((Get-DispField $r.Text 'Attempts') -match '^0 ') $true
+    [void](Invoke-Disp $unav.Main @('-SetStatus', 'codex=ok') $null)
+}
+$nostart = New-DispMain 'nostart' { param($c) $c.vendors.codex.exe = (Join-Path $tmp 'no-such-dir/codex.exe') }
+$wt = New-DispWt $nostart 'start'
+$r = Invoke-DispRun $nostart $wt $null $null $null
+$st = Read-DispStatus $nostart
+Check 'VS-DISP-UNAVAILABLE-start Summary' (Get-DispField $r.Text 'Summary') 'vendor unavailable: start'
+Check 'VS-DISP-UNAVAILABLE-start Needs main GD: install codex' (Get-DispField $r.Text 'Needs main GD') 'install codex'
+Check 'VS-DISP-UNAVAILABLE-start state unavailable (start)' ("$($st.vendors.codex.state)/$($st.vendors.codex.class)") 'unavailable/start'
+
+# ---- VS-STATUS-SET, VS-STATUS-OFF, VS-STATUS-RACE, VS-STATUS-JSON (AC15, AC23) ---------------------------------
+$sm = New-DispMain 'status' $null
+$r = Invoke-Disp $sm.Main @('-SetStatus', 'claude=saver') $null
+$st = Read-DispStatus $sm
+Check 'VS-STATUS-SET claude=saver exit 0' $r.Code 0
+Check 'VS-STATUS-SET claude=saver written' ([string]$st.vendors.claude.state) 'saver'
+$s = Invoke-Disp $sm.Main @('-Status') $null
+Check 'VS-STATUS-SET -Status prints claude: saver' ($s.Text -match '(?m)^claude: saver\r?$') $true
+Check 'VS-STATUS-SET -Status prints codex: ok' ($s.Text -match '(?m)^codex: ok\r?$') $true
+$future = ([DateTimeOffset]::Now.AddHours(3)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+[void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=stop', '-ResetAt', $future) $null)
+$st = Read-DispStatus $sm
+Check 'VS-STATUS-SET claude=stop -ResetAt stored' ("$($st.vendors.claude.state) $($st.vendors.claude.reset_at)") "stop $future"
+$s = Invoke-Disp $sm.Main @('-Status') $null
+Check 'VS-STATUS-SET -Status prints the reset time' ($s.Text -match ('(?m)^claude: stop until ' + [regex]::Escape($future))) $true
+[void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null)
+Check 'VS-STATUS-SET claude=ok' ([string](Read-DispStatus $sm).vendors.claude.state) 'ok'
+foreach ($bad in 'codex=saver', 'claude=off', 'foo=ok', 'claude') {
+    Check "VS-STATUS-SET -SetStatus $bad is a usage error (64)" (Invoke-Disp $sm.Main @('-SetStatus', $bad) $null).Code 64
+}
+$r = Invoke-Disp $sm.Main @('-SetStatus', 'codex=off', '-ResetAt', $future) $null
+Check 'VS-STATUS-OFF codex=off -ResetAt is a usage error (64)' $r.Code 64
+Check 'VS-STATUS-OFF usage error still prints a Failed envelope' (Get-DispField $r.Text 'Status') 'Failed'
+[void](Invoke-Disp $sm.Main @('-SetStatus', 'codex=off') $null)
+$st = Read-DispStatus $sm
+Check 'VS-STATUS-OFF codex off, no reset_at' ("$($st.vendors.codex.state)|$($st.vendors.codex.reset_at)") 'off|'
+Check 'VS-STATUS-OFF -Status prints codex: off' ((Invoke-Disp $sm.Main @('-Status') $null).Text -match '(?m)^codex: off\r?$') $true
+$wt = New-DispWt $sm 'off'
+$rec = New-DispRec 'off'
+$r = Invoke-DispRun $sm $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-STATUS-OFF dispatch Blocked: vendor off' ("$(Get-DispField $r.Text 'Status')|$(Get-DispField $r.Text 'Summary')") 'Blocked|vendor off'
+Check 'VS-STATUS-OFF codex never started' (@(Get-DispRecords $rec 'exec').Count + @(Get-DispRecords $rec 'login').Count) 0
+[void](Invoke-Disp $sm.Main @('-SetStatus', 'codex=ok') $null)
+$r = Invoke-DispRun $sm $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
+Check 'VS-STATUS-OFF codex=ok -> the dispatch runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
+
+# RACE: six concurrent writers; the latest reset_at wins and the file stays valid JSON.
+$baseT = [DateTimeOffset]::Now.AddDays(1)
+$fmt = { param($t) $t.ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture) }
+$procs = foreach ($h in 3, 6, 1, 5, 2, 4) {
+    $psi = [Diagnostics.ProcessStartInfo]::new($shell)
+    foreach ($x in @('-NoProfile', '-NonInteractive', '-File', $dispTool, '-SetStatus', 'claude=saver', '-ResetAt', (& $fmt $baseT.AddHours($h)))) { $psi.ArgumentList.Add($x) }
+    $psi.WorkingDirectory = $sm.Main
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    [Diagnostics.Process]::Start($psi)
+}
+$codes = @(foreach ($p in $procs) { [void]$p.StandardOutput.ReadToEnd(); [void]$p.StandardError.ReadToEnd(); $p.WaitForExit(); $p.ExitCode })
+$valid = $true
+try { $st = Read-DispStatus $sm } catch { $valid = $false }
+Check 'VS-STATUS-RACE every writer exits 0' (($codes | Where-Object { $_ -ne 0 }).Count) 0
+Check 'VS-STATUS-RACE file stays valid JSON' ($valid -and $null -ne $st) $true
+Check 'VS-STATUS-RACE the later reset_at wins' ([string]$st.vendors.claude.reset_at) (& $fmt $baseT.AddHours(6))
+Check 'VS-STATUS-RACE no lock left behind' (Test-Path -LiteralPath (Join-Path $sm.Main '.workflow/vendor-status.json.lock')) $false
+[void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null)
+
+# Written failing on purpose: T11 (AC31, LIVE-E2E-FW) builds -Status -Json through Codex.
+$j = Invoke-Disp $sm.Main @('-Status', '-Json') $null
+$jsonOk = $false
+try { $doc = $j.Text | ConvertFrom-Json -AsHashtable; $jsonOk = ($j.Code -eq 0 -and $doc.vendors.codex.state -eq 'ok' -and $doc.vendors.claude.state -eq 'ok') } catch { }
+Check 'VS-STATUS-JSON -Status -Json prints vendor states as JSON (fails until T11 builds it)' $jsonOk $true
+
+# ---- VS-ROUTE-* (AC37) -----------------------------------------------------------------------------------------
+$rm = New-DispMain 'route' $null
+function Get-DispRoute([string]$RoleName, [string]$StepName, [string]$SizeName = 'M', [string]$RiskName = 'no') {
+    return ((Invoke-Disp $rm.Main @('-Route', '-Role', $RoleName, '-Step', $StepName, '-Size', $SizeName, '-Risk', $RiskName) $null).Text.Trim())
+}
+Check 'VS-ROUTE-default csharp-engineer serial -> codex at the sonnet tier' ((Get-DispRoute 'csharp-engineer' 'serial') -match '^Route: codex gpt-6\.2-sol/medium - core-impl chain') $true
+Check 'VS-ROUTE-default netcode-engineer M -> codex, effort override xhigh' ((Get-DispRoute 'netcode-engineer' 'serial') -match '^Route: codex gpt-6\.2-sol/xhigh - ') $true
+Check 'VS-ROUTE-netcodeL netcode-engineer L -> claude' ((Get-DispRoute 'netcode-engineer' 'serial' 'L') -match '^Route: claude - netcode-engineer at Size L') $true
+Check 'VS-ROUTE-risk backend-engineer risk yes -> claude' ((Get-DispRoute 'backend-engineer' 'serial' 'M' 'yes') -match '^Route: claude - risk flag') $true
+Check 'VS-ROUTE-risk backend-engineer risk no -> codex' ((Get-DispRoute 'backend-engineer' 'serial') -match '^Route: codex ') $true
+Check 'VS-ROUTE-gate code-reviewer -> claude' ((Get-DispRoute 'code-reviewer' 'serial') -match '^Route: claude - gate agent') $true
+Check 'VS-ROUTE-default Editor role (not in vendors.json) -> claude' ((Get-DispRoute 'playtest-tester' 'serial') -match '^Route: claude - ') $true
+Check 'VS-ROUTE-fix fix step starts with claude' ((Get-DispRoute 'csharp-engineer' 'fix') -match '^Route: claude - fix-impl chain') $true
+Check 'VS-ROUTE-framework framework step starts with claude' ((Get-DispRoute 'general-purpose' 'framework') -match '^Route: claude - framework-impl chain') $true
+[void](Invoke-Disp $rm.Main @('-SetStatus', 'claude=saver') $null)
+Check 'VS-ROUTE-saver fix step -> codex first' ((Get-DispRoute 'csharp-engineer' 'fix') -match '^Route: codex gpt-6\.2-sol/medium - fix-impl chain, claude saver') $true
+Check 'VS-ROUTE-saver framework step -> codex (general-purpose tier sonnet)' ((Get-DispRoute 'general-purpose' 'framework') -match '^Route: codex gpt-6\.2-sol/medium - framework-impl chain, claude saver') $true
+Check 'VS-ROUTE-saver risk rule still wins' ((Get-DispRoute 'backend-engineer' 'serial' 'M' 'yes') -match '^Route: claude - risk flag') $true
+[void](Invoke-Disp $rm.Main @('-SetStatus', 'claude=stop') $null)
+Check 'VS-ROUTE-stop -> Route: none - claude stop' (Get-DispRoute 'csharp-engineer' 'serial') 'Route: none - claude stop'
+[void](Invoke-Disp $rm.Main @('-SetStatus', 'claude=ok') $null)
+[void](Invoke-Disp $rm.Main @('-SetStatus', 'codex=off') $null)
+Check 'VS-ROUTE-off codex off -> claude' ((Get-DispRoute 'csharp-engineer' 'serial') -match '^Route: claude - core-impl chain, codex off') $true
+[void](Invoke-Disp $rm.Main @('-SetStatus', 'codex=ok') $null)
+$soon = ([DateTimeOffset]::Now.AddHours(2)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+$doc = Read-DispStatus $rm
+$doc.vendors['codex'] = @{ state = 'exhausted'; reset_at = $soon; class = 'limit'; source = 'test' }
+Write-DispFile $rm.Main '.workflow/vendor-status.json' ($doc | ConvertTo-Json -Depth 5)
+Check 'VS-ROUTE-exhausted codex exhausted -> claude, reason names the reset' ((Get-DispRoute 'csharp-engineer' 'serial') -match ('^Route: claude - core-impl chain, codex exhausted until ' + [regex]::Escape($soon))) $true
+Check 'VS-ROUTE-usage missing -Size is a usage error (64)' (Invoke-Disp $rm.Main @('-Route', '-Role', 'csharp-engineer', '-Step', 'serial', '-Risk', 'no') $null).Code 64
+Check 'VS-DISP-USAGE no mode is a usage error (64)' (Invoke-Disp $rm.Main @() $null).Code 64

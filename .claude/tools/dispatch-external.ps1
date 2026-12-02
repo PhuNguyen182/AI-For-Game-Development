@@ -1,0 +1,1873 @@
+#requires -Version 7
+<#
+.SYNOPSIS
+Sends one Editor-free implementer step to an external vendor (Codex) in a lane worktree and returns its result as the
+agent-protocol text envelope. Also sets and prints vendor state, and resolves the vendor route of a step.
+
+.DESCRIPTION
+  -BriefFile <path> [-MaxWaitSec 540]
+      Reads the brief's markers from the file only: Feature: or Bug:, Vendor:, Role:, Worktree:, Base:, Attempt:, Size:,
+      Risk flag:, Step:, Files-in-scope:; optional Test-command: (JSON argv), Resume-session:, Partial state from <v>:,
+      Downgrade-approved: D-###. Pre-checks, then starts `codex exec` in the worktree through a detached runner and
+      waits up to -MaxWaitSec. Prints the envelope (exit 0), or `Running: <runId>` (exit 3) while the run goes on.
+  -Attach <runId> [-MaxWaitSec 540]
+      Waits for a detached run and prints its envelope (exit 0), or `Running: <runId>` again (exit 3).
+  -SetStatus <vendor>=<state> [-ResetAt <iso>]
+      claude ok|saver|stop, codex ok|off. Writes <main>/.workflow/vendor-status.json.
+  -Status [-Json]
+      One line per vendor: `<vendor>: <state>[ (<class>)][ until <reset>]`. -Json is built in T11.
+  -Route -Role <r> -Step serial|lanes|fix|framework -Size S|M|L -Risk yes|no
+      Prints `Route: <vendor>[ <model>/<effort>] - <reason>`.
+
+  Read deny (D-016, D-017, D-020): every workspace-write run passes one permission profile that denies the home paths,
+  <main>/<read_deny.main_paths> (Unity Editor caches) and every ignored Editor-cache or secret-path entry the main
+  checkout holds (folders as folder entries, files as file entries). The DENY ACE of each entry is checked after the
+  run. Such files inside the worktree are refused. A read-only role is refused while any deny entry applies, since
+  `--sandbox read-only` reads outside the worktree (P4). vendors.codex.max_parallel live runs at most: one more is
+  Blocked `vendor busy` (no attempt, no status change).
+
+  <main> is the main checkout of the current directory. vendors.json, the envelope schema, the role bodies and the
+  vendor status are read from <main> only. Every child process takes an argv array; no command string is built from
+  input. stdout carries only the envelope (secret-scanned) or the mode's own lines; diagnostics go to stderr.
+
+  Run folder: <main>/.workflow/evidence/<slug | bug-<n> | adhoc>/attempt-<n>/<role>-codex-<runId>/ holding
+  context.json, events.jsonl, stderr.txt, result.json, exit.json, partial.patch, test.log, envelope.txt.
+  <main>/.workflow/runs/<runId> holds the run folder's path.
+
+.NOTES
+Outcome precedence (first match wins): 1 codex off/exhausted/unavailable before start; 2 pre-start refusal (AC17,
+a secret in the prompt, stale generated hooks, login, read deny, vendor busy); 3 a secret, .workflow/, generated or unlisted protected path in
+the worker diff; 4 usage limit; 5 model missing; 6 unavailable (auth, network, server, start); 7 total timeout;
+8 invalid envelope; 9 changed mismatch, out-of-scope path, test re-run failure, read-deny ACE lost; 10 the worker's
+status.
+Exit codes: 0 done (any Status); 3 `Running: <runId>`; 64 usage error; 70 internal failure. 64 and 70 still print a
+Failed envelope.
+#>
+param(
+    [string]$BriefFile,
+    [string]$Attach,
+    [string]$MaxWaitSec,
+    [string]$SetStatus,
+    [string]$ResetAt,
+    [switch]$Status,
+    [switch]$Json,
+    [switch]$Route,
+    [string]$Role,
+    [string]$Step,
+    [string]$Size,
+    [string]$Risk,
+    [string]$RunWorker,
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$Rest
+)
+$ErrorActionPreference = 'Stop'
+$script:Utf8 = [Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = $script:Utf8 } catch { }
+
+# A caller's GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE would override every -C below.
+foreach ($v in 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX') {
+    Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+}
+
+$script:Dot = [string][char]0x00B7
+$script:EmDash = [string][char]0x2014
+$script:RunIdPattern = '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$'
+$script:GeneratedPaths = @('AGENTS.md', '.agents/', '.codex/', '.githooks/')
+$script:ReservedLabels = @('Status', 'Summary', 'Changed', 'Verified', 'Not verified', 'Attempts', 'Assumptions', 'Limitations',
+    'Out of scope', 'Fixes', 'Needs main GD', 'Next', 'Infeasible', 'Vendor', 'Model', 'Session', 'Events', 'Envelope-file',
+    'Next-vendor', 'Refused', 'Running')
+$script:PostLock = $null
+$script:Pwsh = (Get-Process -Id $PID).Path
+$script:Usage = @'
+Usage:
+  dispatch-external.ps1 -BriefFile <path> [-MaxWaitSec 540]
+  dispatch-external.ps1 -Attach <runId> [-MaxWaitSec 540]
+  dispatch-external.ps1 -SetStatus <vendor>=<state> [-ResetAt <iso>]   (claude ok|saver|stop, codex ok|off)
+  dispatch-external.ps1 -Status [-Json]
+  dispatch-external.ps1 -Route -Role <r> -Step serial|lanes|fix|framework -Size S|M|L -Risk yes|no
+'@
+
+# common.ps1: Find-Secrets, Find-AddedSecrets, Find-ForbiddenFiles, Get-BugsRoot, Get-GitExe and the path regexes.
+# Missing or unreadable secret patterns fail closed: nothing starts.
+$script:CommonError = $null
+try { . (Join-Path $PSScriptRoot '../hooks/common.ps1') } catch { $script:CommonError = $_.Exception.Message }
+if (-not $script:CommonError -and $script:SecretPatterns.Count -eq 0) {
+    $script:CommonError = '.claude/hooks/secret-patterns.txt is missing, empty or malformed'
+}
+$script:JsonDateKind = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
+
+# =================================================================================================================
+# Envelope
+# =================================================================================================================
+
+# One line: control characters (CR, LF, tab, U+2028 ...) become a space, so worker text can never start a field line.
+function ConvertTo-OneLine($Value, [int]$Max = 2000) {
+    if ($null -eq $Value) { return '' }
+    $s = [regex]::Replace([string]$Value, '[\x00-\x1F\x7F\u0085\u2028\u2029]+', ' ').Trim()
+    if ($s.Length -gt $Max) { $s = $s.Substring(0, $Max) + '...' }
+    return $s
+}
+function Get-OrNone($Value) {
+    $s = ConvertTo-OneLine $Value
+    if ($s) { return $s }
+    return 'none'
+}
+function Format-Items($Items, [string]$Sep = '; ') {
+    $xs = @(foreach ($i in @($Items)) { $s = ConvertTo-OneLine $i; if ($s -and $s -ne 'none') { $s } })
+    if (-not $xs.Count) { return 'none' }
+    return ($xs -join $Sep)
+}
+
+function New-Envelope {
+    return [ordered]@{
+        Status = 'Failed'; Summary = 'none'
+        Changed = [Collections.Generic.List[string]]::new()
+        Verified = [Collections.Generic.List[string]]::new()
+        NotVerified = [Collections.Generic.List[string]]::new()
+        Attempts = 'none'
+        Assumptions = [Collections.Generic.List[string]]::new()
+        Limitations = [Collections.Generic.List[string]]::new()
+        OutOfScope = [Collections.Generic.List[string]]::new()
+        Fixes = [Collections.Generic.List[string]]::new()
+        NeedsMainGd = 'none'; Next = 'none'; Infeasible = 'none'
+        Extras = [Collections.Generic.List[string]]::new()
+        Vendor = 'codex'; Model = 'none'; Session = 'none'; Events = 'none'; EnvelopeFile = 'none'; NextVendor = 'none'
+        Refused = [Collections.Generic.List[string]]::new()
+    }
+}
+
+function Format-Envelope($E) {
+    $o = [Collections.Generic.List[string]]::new()
+    $o.Add('Status: ' + (Get-OrNone $E.Status))
+    $o.Add('Summary: ' + (Get-OrNone $E.Summary))
+    if ($E.Changed.Count) {
+        $o.Add('Changed:')
+        foreach ($c in $E.Changed) { $o.Add('- ' + (ConvertTo-OneLine $c)) }
+    }
+    else { $o.Add('Changed: none') }
+    $o.Add('Verified: ' + (Format-Items $E.Verified) + " $script:Dot Not verified: " + (Format-Items $E.NotVerified))
+    $o.Add('Attempts: ' + (Get-OrNone $E.Attempts))
+    $o.Add('Assumptions: ' + (Format-Items $E.Assumptions))
+    $o.Add('Limitations: ' + (Format-Items $E.Limitations))
+    $o.Add('Out of scope: ' + (Format-Items $E.OutOfScope))
+    $o.Add('Fixes: ' + (Format-Items $E.Fixes ', '))
+    $o.Add('Needs main GD: ' + (Get-OrNone $E.NeedsMainGd))
+    $o.Add('Next: ' + (Get-OrNone $E.Next))
+    if ((Get-OrNone $E.Infeasible) -ne 'none') { $o.Add('Infeasible: ' + (ConvertTo-OneLine $E.Infeasible)) }
+    foreach ($x in $E.Extras) { $o.Add((ConvertTo-OneLine $x)) }
+    $o.Add('Vendor: ' + (Get-OrNone $E.Vendor))
+    $o.Add('Model: ' + (Get-OrNone $E.Model))
+    $o.Add('Session: ' + (Get-OrNone $E.Session))
+    $o.Add('Events: ' + (Get-OrNone $E.Events))
+    $o.Add('Envelope-file: ' + (Get-OrNone $E.EnvelopeFile))
+    $o.Add('Next-vendor: ' + (Get-OrNone $E.NextVendor))
+    if ($E.Refused.Count) { foreach ($r in $E.Refused) { $o.Add('Refused: ' + (ConvertTo-OneLine $r)) } }
+    else { $o.Add('Refused: none') }
+    return ($o -join "`n")
+}
+
+# Renders, secret-scans, saves envelope.txt in the run folder and prints the envelope. Never returns.
+function Write-Final($E, [int]$Code, [string]$RunDir) {
+    if ($RunDir) { $E.EnvelopeFile = Join-Path $RunDir 'envelope.txt' }
+    $text = Format-Envelope $E
+    if (-not $script:CommonError) {
+        $hits = @(Find-Secrets $text)
+        if ($hits.Count) {
+            $F = New-Envelope
+            $F.Summary = 'the rendered envelope held a secret; it was withheld (see Refused)'
+            $F.Next = 'inspect the run folder by hand; never paste its raw files'
+            foreach ($k in 'Vendor', 'Model', 'Session', 'Events', 'EnvelopeFile') { $F[$k] = $E[$k] }
+            foreach ($h in $hits) { $F.Refused.Add("secret in envelope: $h") }
+            $text = Format-Envelope $F
+        }
+    }
+    if ($RunDir) {
+        try { [IO.File]::WriteAllText((Join-Path $RunDir 'envelope.txt'), $text + "`n", $script:Utf8) }
+        catch { [Console]::Error.WriteLine("Warning: envelope.txt not written: $($_.Exception.Message)") }
+    }
+    if ($script:PostLock) { Remove-Item -LiteralPath $script:PostLock -Force -ErrorAction SilentlyContinue }
+    [Console]::Out.Write($text + "`n")
+    [Console]::Out.Flush()
+    exit $Code
+}
+
+function Stop-Usage([string]$Message, [string]$RunDir) {
+    [Console]::Error.WriteLine("Usage error: $Message")
+    [Console]::Error.WriteLine($script:Usage)
+    $E = New-Envelope
+    $E.Summary = "dispatcher usage error: $Message"
+    $E.NotVerified.Add('codex not started')
+    $E.Attempts = '0 - not counted (usage error)'
+    $E.Next = 'fix the call or the brief, then run it again'
+    Write-Final $E 64 $RunDir
+}
+
+function Stop-Internal([string]$Message, [string]$RunDir) {
+    [Console]::Error.WriteLine("Failed: $Message")
+    $E = New-Envelope
+    $E.Summary = "dispatcher failure: $Message"
+    $E.NotVerified.Add('the run could not be checked; treat the worktree as unreviewed')
+    $E.Attempts = '0 - not counted (dispatcher failure)'
+    $E.Next = 'inspect the run folder and the worktree before any retry'
+    Write-Final $E 70 $RunDir
+}
+
+# =================================================================================================================
+# Processes, JSON, git
+# =================================================================================================================
+
+# One child process from an argv array. Returns { Code; Out; Err; TimedOut; StartError }.
+# -EnvMap replaces the child environment; -EnvAdd adds to a copy of this process's environment.
+function Invoke-Proc {
+    param([string]$Exe, [object[]]$Argv, [string]$Cwd, [Collections.IDictionary]$EnvMap, [hashtable]$EnvAdd,
+        [int]$TimeoutSec = 120, [string]$Stdin)
+    $r = [pscustomobject]@{ Code = $null; Out = ''; Err = ''; TimedOut = $false; StartError = $null }
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    foreach ($a in @($Argv)) { $psi.ArgumentList.Add([string]$a) }
+    if ($Cwd) { $psi.WorkingDirectory = $Cwd }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $script:Utf8
+    $psi.StandardErrorEncoding = $script:Utf8
+    $psi.StandardInputEncoding = $script:Utf8
+    if ($EnvMap) {
+        $psi.Environment.Clear()
+        foreach ($k in $EnvMap.Keys) { $psi.Environment[[string]$k] = [string]$EnvMap[$k] }
+    }
+    if ($EnvAdd) { foreach ($k in $EnvAdd.Keys) { $psi.Environment[[string]$k] = [string]$EnvAdd[$k] } }
+    try { $p = [Diagnostics.Process]::Start($psi) } catch { $r.StartError = $_.Exception.Message; return $r }
+    try {
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        try { if ($Stdin) { $p.StandardInput.Write($Stdin) }; $p.StandardInput.Close() } catch { }
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            $r.TimedOut = $true
+            try { $p.Kill($true) } catch { }
+            [void]$p.WaitForExit(10000)
+        }
+        else { $p.WaitForExit() }
+        if ($outTask.Wait(10000)) { $r.Out = $outTask.Result }
+        if ($errTask.Wait(10000)) { $r.Err = $errTask.Result }
+        if (-not $r.TimedOut) { $r.Code = $p.ExitCode }
+    }
+    finally { $p.Dispose() }
+    return $r
+}
+
+function ConvertFrom-JsonText([string]$Text) {
+    if ($script:JsonDateKind) { return ($Text | ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String) }
+    return ($Text | ConvertFrom-Json -AsHashtable -NoEnumerate)
+}
+function Read-JsonFile([string]$Path) {
+    return (ConvertFrom-JsonText ([IO.File]::ReadAllText($Path, $script:Utf8)))
+}
+function Write-JsonFile([string]$Path, $Value) {
+    $tmp = "$Path.$([guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"
+    [IO.File]::WriteAllText($tmp, ($Value | ConvertTo-Json -Depth 12) + "`n", $script:Utf8)
+    Move-Replace $tmp $Path
+}
+function Move-Replace([string]$From, [string]$To) {
+    for ($i = 0; ; $i++) {
+        try { [IO.File]::Move($From, $To, $true); return }
+        catch {
+            if ($i -ge 40) { Remove-Item -LiteralPath $From -Force -ErrorAction SilentlyContinue; throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+}
+
+function Invoke-Git([string]$Dir, [string[]]$GitArgs, [hashtable]$EnvAdd, [int]$TimeoutSec = 300) {
+    $git = Get-GitExe
+    if (-not $git) { throw 'git is not on PATH' }
+    return (Invoke-Proc -Exe $git -Argv (@('-C', $Dir, '-c', 'core.quotepath=off') + $GitArgs) -EnvAdd $EnvAdd -TimeoutSec $TimeoutSec)
+}
+function Invoke-GitOrThrow([string]$Dir, [string[]]$GitArgs, [hashtable]$EnvAdd) {
+    $r = Invoke-Git $Dir $GitArgs $EnvAdd
+    if ($r.Code -ne 0) { throw "git $($GitArgs -join ' ') in $Dir exited $($r.Code): $($r.Err.Trim())" }
+    return $r.Out
+}
+
+function ConvertTo-NormPath([string]$Path) { return (([IO.Path]::GetFullPath($Path)) -replace '\\', '/').TrimEnd('/') }
+
+# The main checkout of the current directory (a linked worktree resolves to its main checkout), or $null.
+function Resolve-MainCheckout {
+    $cwd = (Get-Location).ProviderPath
+    try { $r = Invoke-Git $cwd @('rev-parse', '--show-toplevel') } catch { return $null }
+    if ($r.Code -ne 0) { return $null }
+    try { $main = Get-BugsRoot ([IO.Path]::GetFullPath($r.Out.Trim())) } catch { return $null }
+    return ([IO.Path]::GetFullPath($main)).TrimEnd('\', '/')
+}
+
+function Resolve-Commit([string]$Dir, [string]$Ref) {
+    $r = Invoke-Git $Dir @('rev-parse', '--verify', '--quiet', '--end-of-options', "$Ref^{commit}")
+    if ($r.Code -ne 0) { return $null }
+    return $r.Out.Trim()
+}
+
+function Get-FileSha([string]$Root, [string]$Rel) {
+    if ($Rel.EndsWith('/')) { return 'dir' }
+    $full = Join-Path $Root $Rel
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return 'missing' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() } finally { $fs.Dispose() }
+    }
+    catch { return 'unreadable' }
+    finally { $sha.Dispose() }
+}
+
+# `git status --porcelain=v1 -z --untracked-files=all` as { path -> "XY|sha256" }; .tmp-codex/ is left out.
+function Get-WtStatus([string]$Root) {
+    $out = Invoke-GitOrThrow $Root @('status', '--porcelain=v1', '-z', '--untracked-files=all')
+    $map = @{}
+    $tokens = $out -split "`0"
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $t = $tokens[$i]
+        if ($t.Length -lt 4) { continue }
+        $xy = $t.Substring(0, 2); $paths = @($t.Substring(3))
+        if ($xy -match '[RC]') { $i++; if ($i -lt $tokens.Count) { $paths += $tokens[$i] } }
+        foreach ($p in $paths) {
+            if (-not $p -or $p.StartsWith('.tmp-codex/')) { continue }
+            $map[$p] = $xy + '|' + (Get-FileSha $Root $p)
+        }
+    }
+    return $map
+}
+
+# Paths whose status or content differs between two Get-WtStatus maps, sorted.
+function Get-ChangedPaths($Before, $After) {
+    $set = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($k in @($Before.Keys)) { if (-not $After.Contains($k) -or [string]$After[$k] -ne [string]$Before[$k]) { [void]$set.Add([string]$k) } }
+    foreach ($k in @($After.Keys)) { if (-not $Before.Contains($k)) { [void]$set.Add([string]$k) } }
+    return @($set)
+}
+
+# Ignored, untracked entries of a checkout (`--directory` collapses ignored folders), or $null when git fails.
+function Get-IgnoredEntries([string]$Root, [switch]$Files, [string[]]$Pathspec) {
+    $a = @('ls-files', '-z', '--others', '--ignored', '--exclude-standard')
+    if (-not $Files) { $a += @('--directory', '--no-empty-directory') }
+    if ($Pathspec) { $a += '--'; $a += $Pathspec }
+    $r = Invoke-Git $Root $a
+    if ($r.Code -ne 0) { return $null }
+    # The leading comma keeps an empty list a list: $null means the scan failed.
+    return , @($r.Out -split "`0" | Where-Object { $_ })
+}
+
+# =================================================================================================================
+# vendors.json, routing, vendor status
+# =================================================================================================================
+
+function New-Rx([string]$Pattern) { return [regex]::new($Pattern, [Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(1)) }
+function Test-RxMatch([string]$Pattern, [string]$Text) {
+    try { return (New-Rx $Pattern).Match($Text) } catch [Text.RegularExpressions.RegexMatchTimeoutException] {
+        [Console]::Error.WriteLine("Warning: pattern timed out: $Pattern"); return [Text.RegularExpressions.Match]::Empty
+    }
+}
+
+function Read-Vendors([string]$Main) {
+    $p = Join-Path $Main '.claude/vendors/vendors.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "no vendors.json at $p" }
+    $cfg = Read-JsonFile $p
+    if (-not ($cfg -is [Collections.IDictionary]) -or $cfg.version -ne 1 -or -not $cfg.vendors -or -not $cfg.vendors.codex) {
+        throw "$p is not version 1 or has no vendors.codex"
+    }
+    # Every pattern compiles now, so a broken one fails closed before anything starts.
+    $c = $cfg.vendors.codex
+    $all = @($c.limit_patterns) + @($c.model_missing_patterns) + @(foreach ($rp in @($c.reset_patterns)) { $rp.regex; if ($rp.strip) { $rp.strip } })
+    if ($c.unavailable_patterns) { foreach ($k in @($c.unavailable_patterns.Keys)) { $all += @($c.unavailable_patterns[$k]) } }
+    foreach ($pat in $all) { if ($pat) { [void](New-Rx ([string]$pat)) } }
+    return $cfg
+}
+function Get-VendorsOrStop([string]$Main) {
+    try { return (Read-Vendors $Main) } catch { Stop-Internal "vendors.json: $($_.Exception.Message)" }
+}
+
+function Get-RoleCfg($Cfg, [string]$RoleName) {
+    if ($Cfg.roles -and $Cfg.roles.Contains($RoleName)) { return $Cfg.roles[$RoleName] }
+    return $null
+}
+
+# The agent file's frontmatter (text between the first two --- lines), or ''.
+function Get-Frontmatter([string]$Text) {
+    $m = [regex]::Match($Text, '\A---\r?\n(.*?)\r?\n---\r?\n', 'Singleline')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+function Get-AgentModel([string]$Main, [string]$RoleName) {
+    $f = Join-Path $Main ".claude/agents/$RoleName.md"
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return $null }
+    $m = [regex]::Match((Get-Frontmatter ([IO.File]::ReadAllText($f, $script:Utf8))), '(?m)^model:\s*([A-Za-z0-9._-]+)\s*$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+# { model; effort; tier } for the role's Codex tier, or $null. Role effort overrides the tier's.
+function Get-CodexTier($Cfg, [string]$Main, [string]$RoleName) {
+    $rc = Get-RoleCfg $Cfg $RoleName
+    $tierName = if ($rc -and $rc.tier) { [string]$rc.tier } else { Get-AgentModel $Main $RoleName }
+    if (-not $tierName -or -not $Cfg.tiers -or -not $Cfg.tiers.Contains($tierName)) { return $null }
+    $t = $Cfg.tiers[$tierName]
+    if (-not $t.codex -or -not $t.codex.model) { return $null }
+    $effort = if ($rc -and $rc.effort) { [string]$rc.effort } else { [string]$t.codex.effort }
+    return @{ model = [string]$t.codex.model; effort = $effort; tier = $tierName }
+}
+
+function Get-ChainName($Cfg, [string]$RoleName, [string]$StepName) {
+    if ($StepName -eq 'fix') { return 'fix-impl' }
+    if ($StepName -eq 'framework') { return 'framework-impl' }
+    $rc = Get-RoleCfg $Cfg $RoleName
+    if ($rc -and $rc.class) { return [string]$rc.class }
+    return 'gate'
+}
+
+# The chain in walk order. Claude saver puts every non-downgrade codex entry first (routing.md: Claude saver).
+function Get-OrderedChain($Cfg, [string]$ChainName, [string]$ClaudeState) {
+    $chain = @()
+    if ($Cfg.chains -and $Cfg.chains.Contains($ChainName)) { $chain = @($Cfg.chains[$ChainName]) }
+    if ($ClaudeState -ne 'saver') { return $chain }
+    $first = @($chain | Where-Object { $_.vendor -eq 'codex' -and -not $_.downgrade })
+    $restOf = @($chain | Where-Object { -not ($_.vendor -eq 'codex' -and -not $_.downgrade) })
+    return @($first + $restOf)
+}
+
+$script:SizeRank = @{ S = 1; M = 2; L = 3 }
+
+# Why a step of this role may not go to codex, or $null when it may (AC17 role, gate, risk and size rules).
+function Get-Ineligible($Cfg, [string]$RoleName, [string]$SizeName, [string]$RiskName) {
+    $rc = Get-RoleCfg $Cfg $RoleName
+    if (-not $rc) { return "role $RoleName is not in vendors.json roles" }
+    if ([string]$rc.class -eq 'gate') { return "gate agent $RoleName stays on claude" }
+    if (-not $rc.codex) { return "role $RoleName is not enabled for codex" }
+    if ($RiskName -eq 'yes' -and $rc.claude_on_risk) { return "risk flag keeps $RoleName on claude" }
+    if ($rc.max_size -and $script:SizeRank[$SizeName] -gt $script:SizeRank[[string]$rc.max_size]) {
+        return "$RoleName at Size $SizeName stays on claude (max_size $($rc.max_size))"
+    }
+    return $null
+}
+
+function ConvertTo-Time([string]$Text) {
+    if (-not $Text) { return $null }
+    $o = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$o)) { return $o }
+    return $null
+}
+function Format-Time([DateTimeOffset]$Time) {
+    return $Time.ToLocalTime().ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-StatusPath([string]$Main) { return (Join-Path $Main '.workflow/vendor-status.json') }
+
+# The status document, an empty one when the file is absent, or $null when it cannot be read as one.
+function Read-StatusDoc([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ version = 1; vendors = @{} } }
+    $text = $null
+    for ($i = 0; $i -lt 40 -and $null -eq $text; $i++) {
+        try { $text = [IO.File]::ReadAllText($Path, $script:Utf8) } catch { Start-Sleep -Milliseconds 25 }
+    }
+    if ($null -eq $text) { return $null }
+    try { $doc = ConvertFrom-JsonText $text } catch { return $null }
+    if (-not ($doc -is [Collections.IDictionary]) -or -not ($doc.vendors -is [Collections.IDictionary])) { return $null }
+    return $doc
+}
+function Get-VendorEntry($Doc, [string]$Vendor) {
+    if ($Doc -and $Doc.vendors -and $Doc.vendors.Contains($Vendor)) { return $Doc.vendors[$Vendor] }
+    return $null
+}
+# The state as it reads now: exhausted or unavailable past reset_at reads ok; off never expires.
+function Get-EffectiveState($Doc, [string]$Vendor) {
+    $e = Get-VendorEntry $Doc $Vendor
+    if (-not $e -or -not $e.state) { return 'ok' }
+    $s = [string]$e.state
+    if ($s -in 'exhausted', 'unavailable') {
+        $t = ConvertTo-Time ([string]$e.reset_at)
+        if (-not $t -or $t -le [DateTimeOffset]::Now) { return 'ok' }
+    }
+    return $s
+}
+function Format-StateText($Doc, [string]$Vendor) {
+    $st = Get-EffectiveState $Doc $Vendor
+    $e = Get-VendorEntry $Doc $Vendor
+    $txt = "$Vendor $st"
+    if ($st -eq 'unavailable' -and $e.class) { $txt = "$Vendor unavailable: $($e.class)" }
+    if ($st -notin 'ok', 'off' -and $e -and $e.reset_at) { $txt += " until $($e.reset_at)" }
+    return $txt
+}
+
+# A lock file taken with CreateNew; a lock older than $StaleSec is a crashed holder's and is removed.
+function Enter-FileLock([string]$Lock, [double]$WaitSec, [double]$StaleSec) {
+    $lock = $Lock
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSec)
+    while ($true) {
+        try {
+            $fs = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $fs.Dispose()
+            return $lock
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] { }
+        try {
+            if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lock)).TotalSeconds -gt $StaleSec) {
+                Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; continue
+            }
+        }
+        catch { }
+        if ([DateTime]::UtcNow -ge $deadline) { throw "$lock is held by another writer" }
+        Start-Sleep -Milliseconds 20
+    }
+}
+
+# Writes one vendor's entry under the lock, temp file then rename. The same state keeps the later reset_at; a run
+# event never replaces `off` (only -SetStatus does). Returns the entry as written (or kept).
+function Update-VendorStatus([string]$Path, [string]$Vendor, [hashtable]$New, [switch]$Manual) {
+    $dir = Split-Path $Path -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $lock = Enter-FileLock "$Path.lock" 2 30
+    try {
+        $doc = Read-StatusDoc $Path
+        if (-not $doc) { $doc = @{ version = 1; vendors = @{} } }
+        $old = Get-VendorEntry $doc $Vendor
+        if (-not $Manual -and $old -and [string]$old.state -eq 'off') { return $old }
+        $entry = [ordered]@{
+            state = [string]$New.state; reset_at = $New.reset_at; used_pct = $null; auto = $false
+            class = $New.class; source = [string]$New.source; updated_at = (Format-Time ([DateTimeOffset]::Now))
+        }
+        if ($old) {
+            if ($old.Contains('used_pct')) { $entry.used_pct = $old.used_pct }
+            if ($old.Contains('auto')) { $entry.auto = [bool]$old.auto }
+            if ([string]$old.state -eq $entry.state -and $old.reset_at -and $entry.reset_at) {
+                $a = ConvertTo-Time ([string]$old.reset_at); $b = ConvertTo-Time ([string]$entry.reset_at)
+                if ($a -and $b -and $a -gt $b) { $entry.reset_at = [string]$old.reset_at; if ($old.class) { $entry.class = $old.class } }
+            }
+        }
+        $vendors = [ordered]@{}
+        foreach ($k in @($doc.vendors.Keys | Sort-Object)) { $vendors[[string]$k] = $doc.vendors[$k] }
+        $vendors[$Vendor] = $entry
+        Write-JsonFile $Path ([ordered]@{ version = 1; vendors = $vendors })
+        return $entry
+    }
+    finally { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+}
+
+# The vendor to try next after codex stops: the first chain entry, in walk order, that is not codex and is usable.
+function Get-NextVendor($Cfg, [string]$ChainName, $Doc) {
+    $claude = Get-EffectiveState $Doc 'claude'
+    foreach ($e in (Get-OrderedChain $Cfg $ChainName $claude)) {
+        $v = [string]$e.vendor
+        if ($v -eq 'codex') { continue }
+        $st = Get-EffectiveState $Doc $v
+        if ($v -eq 'claude') { if ($st -eq 'stop') { continue }; return 'claude' }
+        if ($st -ne 'ok') { continue }
+        return $v
+    }
+    return 'none'
+}
+
+function Get-RouteLine($Cfg, [string]$Main, [string]$RoleName, [string]$StepName, [string]$SizeName, [string]$RiskName, $Doc) {
+    $claude = Get-EffectiveState $Doc 'claude'
+    if ($claude -eq 'stop') { return 'Route: none - claude stop' }
+    $why = Get-Ineligible $Cfg $RoleName $SizeName $RiskName
+    if ($why) { return "Route: claude - $why" }
+    $chainName = Get-ChainName $Cfg $RoleName $StepName
+    $tier = Get-CodexTier $Cfg $Main $RoleName
+    $skipped = [Collections.Generic.List[string]]::new()
+    foreach ($e in (Get-OrderedChain $Cfg $ChainName $claude)) {
+        $v = [string]$e.vendor
+        $reason = "$chainName chain"
+        if ($claude -eq 'saver') { $reason += ', claude saver' }
+        if ($v -eq 'claude') {
+            if ($skipped.Count) { $reason += ', ' + ($skipped -join ', ') }
+            return "Route: claude - $reason"
+        }
+        if ($v -eq 'codex') {
+            $st = Get-EffectiveState $Doc 'codex'
+            if ($st -ne 'ok') { $t = Format-StateText $Doc 'codex'; if (-not $skipped.Contains($t)) { $skipped.Add($t) }; continue }
+            if (-not $tier -and -not $e.model) { $t = "no codex tier for $RoleName"; if (-not $skipped.Contains($t)) { $skipped.Add($t) }; continue }
+            $model = if ($e.model) { [string]$e.model } else { $tier.model }
+            $effort = if ($e.effort) { [string]$e.effort } elseif ($tier) { $tier.effort } else { 'medium' }
+            if ($skipped.Count) { $reason += ', ' + ($skipped -join ', ') }
+            if ($e.downgrade) { $reason += ', downgrade entry: needs AskUserQuestion and a vendor-downgrade decision' }
+            return "Route: codex $model/$effort - $reason"
+        }
+    }
+    if (-not $skipped.Count) { $skipped.Add("no usable entry in the $chainName chain") }
+    return 'Route: none - ' + ($skipped -join ', ')
+}
+
+# =================================================================================================================
+# Brief and prompt
+# =================================================================================================================
+
+function Get-Marker([string]$Text, [string]$Name) {
+    $m = [regex]::Match($Text, '(?im)^[ \t*_>-]*' + [regex]::Escape($Name) + '[*_]*:[ \t]*(.*?)[ \t]*$')
+    if (-not $m.Success) { return $null }
+    return $m.Groups[1].Value.Trim().Trim('`').Trim()
+}
+
+function ConvertTo-RelPath([string]$Path, [string]$Root) {
+    $p = (([string]$Path).Trim().Trim('`', '"', "'")) -replace '\\', '/'
+    $r = ($Root -replace '\\', '/').TrimEnd('/') + '/'
+    if ($p.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $p = $p.Substring($r.Length) }
+    while ($p.StartsWith('./')) { $p = $p.Substring(2) }
+    return $p
+}
+
+# True when $Path is listed: an entry ending in / (or a bare folder name) covers everything under it; * and ? glob.
+function Test-PathListed([string]$Path, [string[]]$List) {
+    foreach ($e in @($List)) {
+        if (-not $e) { continue }
+        if ($e.EndsWith('/')) { if ($Path.StartsWith($e, [StringComparison]::OrdinalIgnoreCase)) { return $true }; continue }
+        if ($e.Contains('*') -or $e.Contains('?')) { if ($Path -like $e) { return $true }; continue }
+        if ([string]::Equals($Path, $e, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($Path.StartsWith($e + '/', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# The brief's markers, validated. Any problem is a usage error (exit 64).
+function Read-Brief([string]$Text) {
+    $b = @{}
+    $need = { param($n) $v = Get-Marker $Text $n; if (-not $v) { Stop-Usage "the brief has no '${n}:' line" }; $v }
+
+    $b.Role = & $need 'Role'
+    if ($b.Role -cnotmatch '^[a-z-]+$') { Stop-Usage "Role: '$($b.Role)' is not a role name (^[a-z-]+$)" }
+    $vendor = & $need 'Vendor'
+    $vm = [regex]::Match($vendor, '^codex(?:[ :]+(?<m>[A-Za-z0-9._-]+)/(?<e>[a-z]+))?$')
+    if (-not $vm.Success) { Stop-Usage "Vendor: '$vendor' - this dispatcher sends steps to codex only (Vendor: codex[ <model>/<effort>])" }
+    $b.ModelOverride = if ($vm.Groups['m'].Success) { $vm.Groups['m'].Value } else { $null }
+    $b.EffortOverride = if ($vm.Groups['e'].Success) { $vm.Groups['e'].Value } else { $null }
+
+    $wt = & $need 'Worktree'
+    if (-not [IO.Path]::IsPathRooted($wt)) { Stop-Usage "Worktree: '$wt' is not an absolute path" }
+    $b.Worktree = ([IO.Path]::GetFullPath($wt)).TrimEnd('\', '/')
+    $b.Base = & $need 'Base'
+    if ($b.Base -notmatch '^[0-9a-fA-F]{7,64}$') { Stop-Usage "Base: '$($b.Base)' is not a commit sha" }
+    $att = & $need 'Attempt'
+    $am = [regex]::Match($att, '^(\d{1,4})(?:\s*/\s*(\d{1,4}))?')
+    if (-not $am.Success -or [int]$am.Groups[1].Value -lt 1) { Stop-Usage "Attempt: '$att' is not n/budget" }
+    $b.Attempt = [int]$am.Groups[1].Value
+    $b.Budget = if ($am.Groups[2].Success) { [int]$am.Groups[2].Value } else { $null }
+    $b.Size = (& $need 'Size').ToUpperInvariant()
+    if ($b.Size -notin 'S', 'M', 'L') { Stop-Usage "Size: '$($b.Size)' is not S, M or L" }
+    $b.Risk = (& $need 'Risk flag').ToLowerInvariant()
+    if ($b.Risk -notin 'yes', 'no') { Stop-Usage "Risk flag: '$($b.Risk)' is not yes or no" }
+    $b.Step = (& $need 'Step').ToLowerInvariant()
+    if ($b.Step -notin 'serial', 'lanes', 'fix', 'framework') { Stop-Usage "Step: '$($b.Step)' is not serial, lanes, fix or framework" }
+    $scopeRaw = Get-Marker $Text 'Files-in-scope'
+    if ($null -eq $scopeRaw) { Stop-Usage "the brief has no 'Files-in-scope:' line" }
+    $b.Scope = @(foreach ($s in ($scopeRaw -split '[,;\s]+')) {
+            $p = ConvertTo-RelPath $s $b.Worktree
+            if ($p -and $p -ne 'none') { $p }
+        })
+
+    $feature = Get-Marker $Text 'Feature'
+    if ($feature -eq 'none') { $feature = $null }
+    $bug = Get-Marker $Text 'Bug'
+    if ($bug -eq 'none') { $bug = $null }
+    $b.Bug = $null
+    if ($bug) {
+        $bm = [regex]::Match($bug, '^BUG-(\d{1,6})$')
+        if (-not $bm.Success) { Stop-Usage "Bug: '$bug' is not BUG-####" }
+        $b.Bug = $bug; $b.BugNumber = $bm.Groups[1].Value
+    }
+    if ($feature) {
+        $slug = [IO.Path]::GetFileNameWithoutExtension(($feature -replace '\\', '/').Split('/')[-1])
+        if ($slug -cnotmatch '^[a-z0-9][a-z0-9._-]*$') { Stop-Usage "Feature: '$feature' names no feature slug" }
+        $b.Folder = $slug
+    }
+    elseif ($b.Bug) { $b.Folder = "bug-$($b.BugNumber)" }
+    else { $b.Folder = 'adhoc' }
+
+    $b.TestArgv = $null
+    $tc = Get-Marker $Text 'Test-command'
+    if ($tc -and $tc -ne 'none') {
+        if (-not $tc.StartsWith('[')) { Stop-Usage 'Test-command: must be a JSON argv array, such as ["dotnet","test"]' }
+        try { $arr = $tc | ConvertFrom-Json -NoEnumerate } catch { Stop-Usage "Test-command: is not valid JSON: $tc" }
+        $argv = @($arr)
+        if (-not $argv.Count -or @($argv | Where-Object { -not ($_ -is [string]) -or $_ -eq '' }).Count) {
+            Stop-Usage 'Test-command: must be a non-empty JSON array of non-empty strings'
+        }
+        $b.TestArgv = [string[]]$argv
+    }
+    $rs = Get-Marker $Text 'Resume-session'
+    $b.Resume = $null
+    if ($rs -and $rs -ne 'none') {
+        if ($rs -notmatch '^[0-9A-Za-z-]{8,64}$') { Stop-Usage "Resume-session: '$rs' is not a session id" }
+        $b.Resume = $rs
+    }
+    $b.PartialState = [regex]::IsMatch($Text, '(?im)^[ \t*_>-]*Partial state from\b[^:\n]*:')
+    $da = Get-Marker $Text 'Downgrade-approved'
+    $b.Downgrade = $null
+    if ($da -and $da -ne 'none') {
+        if ($da -notmatch '^D-\d{3,}$') { Stop-Usage "Downgrade-approved: '$da' is not a decision id (D-###)" }
+        $b.Downgrade = $da
+    }
+    return $b
+}
+
+# { Text; Front; Path } for the role: its agent file, else its vendors.json body file; $null when neither exists.
+function Get-RoleSource([string]$Main, [string]$RoleName, $RoleCfg) {
+    $agent = Join-Path $Main ".claude/agents/$RoleName.md"
+    if (Test-Path -LiteralPath $agent -PathType Leaf) {
+        $t = [IO.File]::ReadAllText($agent, $script:Utf8) -replace "`r`n", "`n"
+        $front = Get-Frontmatter $t
+        $body = [regex]::Replace($t, '\A---\n.*?\n---\n', '', 'Singleline').Trim()
+        return @{ Text = $body; Front = $front; Path = $agent }
+    }
+    if ($RoleCfg -and $RoleCfg.body) {
+        $rel = ([string]$RoleCfg.body) -replace '\\', '/'
+        if ($rel -match '(^|/)\.\.(/|$)' -or [IO.Path]::IsPathRooted($rel)) { return $null }
+        $p = Join-Path $Main $rel
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            return @{ Text = ([IO.File]::ReadAllText($p, $script:Utf8) -replace "`r`n", "`n").Trim(); Front = ''; Path = $p }
+        }
+    }
+    return $null
+}
+
+# Skill names: the agent frontmatter `skills:` list, else the body's `## Skills` bullets.
+function Get-RoleSkills($Source) {
+    $names = [Collections.Generic.List[string]]::new()
+    $m = [regex]::Match($Source.Front, '(?ms)^skills:[ \t]*(?:\[(?<inline>[^\]]*)\]|\n(?<list>(?:[ \t]+-[ \t]*\S+[ \t]*\n?)+))')
+    if ($m.Success) {
+        $raw = if ($m.Groups['inline'].Success) { $m.Groups['inline'].Value -split ',' } else { $m.Groups['list'].Value -split "`n" }
+        foreach ($r in $raw) { $n = ($r -replace '^[\s-]+', '').Trim().Trim('"', "'"); if ($n -cmatch '^[a-z0-9][a-z0-9-]*$') { $names.Add($n) } }
+    }
+    else {
+        $s = [regex]::Match($Source.Text, '(?ms)^## Skills[ \t]*\n(.*?)(?=^## |\z)')
+        if ($s.Success) { foreach ($x in [regex]::Matches($s.Groups[1].Value, '(?m)^[ \t]*-[ \t]*`?([a-z0-9][a-z0-9-]*)`?')) { $names.Add($x.Groups[1].Value) } }
+    }
+    return @($names)
+}
+
+function New-Prompt([string]$RoleName, $Source, [string]$Wt, [string]$BriefText) {
+    $skills = @(foreach ($s in (Get-RoleSkills $Source)) {
+            if (Test-Path -LiteralPath (Join-Path $Wt ".agents/skills/$s/SKILL.md") -PathType Leaf) { ".agents/skills/$s/SKILL.md" }
+        })
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add('# External worker run')
+    $lines.Add("You are the $RoleName role, started headless by dispatch-external.ps1 in a git worktree (your working folder). Follow AGENTS.md (Worker rules) and the role below. Your final message is the JSON envelope only.")
+    $lines.Add('')
+    $lines.Add("## Role: $RoleName")
+    $lines.Add($Source.Text)
+    $lines.Add('')
+    $lines.Add('## Skills to read first')
+    if ($skills.Count) { foreach ($s in $skills) { $lines.Add("- $s") } } else { $lines.Add('- none') }
+    $lines.Add('')
+    $lines.Add('## Brief')
+    $lines.Add($BriefText.Trim())
+    return (($lines -join "`n") + "`n")
+}
+
+# =================================================================================================================
+# Read deny, ACE check, child environment
+# =================================================================================================================
+
+function Get-HomeDir {
+    foreach ($n in 'USERPROFILE', 'HOME') { $v = [Environment]::GetEnvironmentVariable($n); if ($v) { return $v } }
+    return [Environment]::GetFolderPath('UserProfile')
+}
+
+# { Profile; Paths; ExecArgs; SandboxArgs; Principal; Problem } from vendors.codex.read_deny (D-016, D-017, D-020):
+# the home paths, then <main>/<read_deny.main_paths>, then $MainRel (ignored Editor caches and secret-path files the
+# main-checkout scan found). Folders are folder entries; a file is a file entry (its parent may be the main checkout,
+# which holds the worktree). Missing paths are skipped. An entry that holds, or sits in, the worktree fails closed.
+function Get-ReadDeny($Codex, [string]$Main, [string]$Wt, [string[]]$MainRel) {
+    $rd = $Codex.read_deny
+    $res = @{ Profile = $null; Paths = @(); ExecArgs = @(); SandboxArgs = @(); Principal = 'CodexSandboxUsers'; Problem = $null }
+    if (-not $rd) { $res.Problem = 'vendors.codex.read_deny is missing (D-017: every workspace-write run passes the deny)'; return $res }
+    $name = [string]$rd.profile
+    if ($name -cnotmatch '^[A-Za-z0-9_-]{1,40}$') { $res.Problem = "read_deny.profile '$name' is not a profile name"; return $res }
+    if ($rd.principal) { $res.Principal = [string]$rd.principal }
+    $homeDir = Get-HomeDir
+    $paths = @(foreach ($p in @($rd.paths)) {
+            $s = [string]$p
+            if ($s -eq '~' -or $s.StartsWith('~/') -or $s.StartsWith('~\')) { $s = Join-Path $homeDir $s.Substring([Math]::Min(2, $s.Length)) }
+            $full = [IO.Path]::GetFullPath($s).TrimEnd('\', '/')
+            if ($rd.skip_missing -and -not (Test-Path -LiteralPath $full)) { continue }
+            $full
+        })
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $paths) { [void]$seen.Add($p) }
+    $wtNorm = (ConvertTo-NormPath $Wt) + '/'
+    $mainFull = ([IO.Path]::GetFullPath($Main)).TrimEnd('\', '/')
+    $mainPaths = [Collections.Generic.List[string]]::new()
+    foreach ($rel in (@($rd.main_paths) + @($MainRel))) {
+        if (-not $rel) { continue }
+        $r = (([string]$rel) -replace '\\', '/').TrimEnd('/')
+        if (-not $r -or [IO.Path]::IsPathRooted($r) -or $r -match '(^|/)\.\.(/|$)') { $res.Problem = "main read-deny entry '$rel' is not a path inside the main checkout"; return $res }
+        $full = ([IO.Path]::GetFullPath((Join-Path $mainFull $r))).TrimEnd('\', '/')
+        if (-not (Test-Path -LiteralPath $full)) { continue }
+        $norm = (ConvertTo-NormPath $full) + '/'
+        if ($wtNorm.StartsWith($norm, [StringComparison]::OrdinalIgnoreCase) -or $norm.StartsWith($wtNorm, [StringComparison]::OrdinalIgnoreCase)) {
+            $res.Problem = "main read-deny entry $full would hold or sit in the worktree $Wt"; return $res
+        }
+        if ($seen.Add($full)) { $mainPaths.Add($full) }
+    }
+    $paths = @($paths) + @($mainPaths)
+    foreach ($p in $paths) { if ($p.Contains("'")) { $res.Problem = "read-deny path holds a quote, which a TOML literal cannot carry: $p"; return $res } }
+    $entryTpl = if ($rd.entry) { [string]$rd.entry } else { "'<abs>'='deny'" }
+    $entries = (@($paths | ForEach-Object { $entryTpl.Replace('<abs>', $_) }) -join ', ')
+    $execArgs = @(foreach ($a in @($rd.args)) { ([string]$a).Replace('<name>', $name).Replace('<entries>', $entries) })
+    $res.Profile = $name
+    $res.Paths = $paths
+    $res.ExecArgs = $execArgs
+    # codex sandbox takes the permissions table only, then -P <profile>.
+    $res.SandboxArgs = @(for ($i = 0; $i -lt $execArgs.Count - 1; $i++) {
+            if ($execArgs[$i] -eq '-c' -and $execArgs[$i + 1].StartsWith("permissions.$name=")) { '-c'; $execArgs[$i + 1] }
+        })
+    return $res
+}
+
+# $true when icacls shows a DENY ACE for the principal on the path, $false when not, $null off Windows.
+function Test-DenyAce([string]$Path, [string]$Principal) {
+    if (-not $IsWindows) { return $null }
+    $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
+    $r = Invoke-Proc -Exe $icacls -Argv @($Path) -TimeoutSec 30
+    if ($r.Code -ne 0) { return $false }
+    return [regex]::IsMatch($r.Out, '(?im)(?:^|[\s\\])' + [regex]::Escape($Principal) + ':\([^\r\n]*\bDENY\b')
+}
+
+# This process's environment minus credentials and Claude session data; TEMP/TMP/TMPDIR into the worktree.
+function Get-ChildEnv([string]$TempDir) {
+    $map = @{}
+    foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $n = [string]$e.Key
+        if ($n -match '^(?:CLAUDE_|ANTHROPIC_)' -or $n -match 'TOKEN|SECRET|PASSWORD' -or $n -match '_KEY$') { continue }
+        if ($n -match '^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|NAMESPACE|PREFIX)$') { continue }
+        $map[$n] = [string]$e.Value
+    }
+    if ($TempDir) { foreach ($n in 'TEMP', 'TMP', 'TMPDIR') { $map[$n] = $TempDir } }
+    return $map
+}
+
+# { Path; Problem } for the vendor exe: an absolute file, or the first Application on PATH. Batch files are refused:
+# cmd.exe re-parses their arguments.
+function Resolve-VendorExe($Codex) {
+    $exe = [string]$Codex.exe
+    $path = $null
+    if (-not $exe) { return @{ Path = $null; Problem = 'vendors.codex.exe is empty' } }
+    if ([IO.Path]::IsPathRooted($exe)) { if (Test-Path -LiteralPath $exe -PathType Leaf) { $path = $exe } }
+    else {
+        $c = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { $path = $c.Source }
+    }
+    if (-not $path) { return @{ Path = $null; Problem = "codex exe '$exe' not found" } }
+    if ($path -match '(?i)\.(?:cmd|bat)$') { return @{ Path = $null; Problem = "codex exe $path is a batch file; its argv cannot pass through cmd.exe safely" } }
+    return @{ Path = $path; Problem = $null }
+}
+
+# =================================================================================================================
+# Run folder: runner, wait, post-checks
+# =================================================================================================================
+
+function New-RunId {
+    $bytes = [byte[]]::new(3)
+    [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    return (Get-Date -Format 'yyyyMMddTHHmmss') + '-' + (([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant())
+}
+
+function Save-ExitInfo([string]$RunDir, [hashtable]$Info) {
+    $file = Join-Path $RunDir 'exit.json'
+    $tmp = "$file.$PID.tmp"
+    $Info.endedAt = Format-Time ([DateTimeOffset]::Now)
+    [IO.File]::WriteAllText($tmp, ($Info | ConvertTo-Json -Depth 4), $script:Utf8)
+    try { [IO.File]::Move($tmp, $file, $false) } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+# -RunWorker: the detached runner. Starts codex, streams its stdout to events.jsonl, enforces the total cap (kills the
+# process tree), writes exit.json. Writes nothing to stdout.
+function Invoke-Runner([string]$RunDir) {
+    $info = @{ code = $null; timedOut = $false; startError = $null; runnerError = $null }
+    try {
+        $ctx = Read-JsonFile (Join-Path $RunDir 'context.json')
+        $psi = [Diagnostics.ProcessStartInfo]::new([string]$ctx.exe)
+        foreach ($a in @($ctx.argv)) { $psi.ArgumentList.Add([string]$a) }
+        $psi.WorkingDirectory = [string]$ctx.wt
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $script:Utf8
+        $psi.StandardErrorEncoding = $script:Utf8
+        $psi.StandardInputEncoding = $script:Utf8
+        $envMap = Get-ChildEnv ([string]$ctx.tmpDir)
+        $psi.Environment.Clear()
+        foreach ($k in $envMap.Keys) { $psi.Environment[$k] = $envMap[$k] }
+        try { $p = [Diagnostics.Process]::Start($psi) }
+        catch { $info.startError = $_.Exception.Message; Save-ExitInfo $RunDir $info; return }
+        $events = [IO.StreamWriter]::new((Join-Path $RunDir 'events.jsonl'), $false, $script:Utf8)
+        $events.AutoFlush = $true
+        try {
+            $errTask = $p.StandardError.ReadToEndAsync()
+            try { $p.StandardInput.Write([string]$ctx.prompt); $p.StandardInput.Close() } catch { }
+            $deadline = [DateTime]::UtcNow.AddSeconds([double]$ctx.totalTimeoutSec)
+            $timedOut = $false
+            while (-not $timedOut) {
+                $t = $p.StandardOutput.ReadLineAsync()
+                while (-not $t.Wait(500)) { if ([DateTime]::UtcNow -ge $deadline) { $timedOut = $true; break } }
+                if ($timedOut) { break }
+                $line = $t.Result
+                if ($null -eq $line) { break }
+                $events.WriteLine($line)
+            }
+            if (-not $timedOut) {
+                $left = [Math]::Max(1000, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                if (-not $p.WaitForExit([int][Math]::Min($left, [int]::MaxValue))) { $timedOut = $true }
+            }
+            if ($timedOut) {
+                $info.timedOut = $true
+                try { $p.Kill($true) } catch { }
+                [void]$p.WaitForExit(15000)
+            }
+            else { $p.WaitForExit(); $info.code = $p.ExitCode }
+            $errText = if ($errTask.Wait(10000)) { $errTask.Result } else { '' }
+            [IO.File]::WriteAllText((Join-Path $RunDir 'stderr.txt'), $errText, $script:Utf8)
+        }
+        finally { $events.Dispose(); $p.Dispose() }
+    }
+    catch { $info.runnerError = $_.Exception.Message }
+    Save-ExitInfo $RunDir $info
+}
+
+function Start-Runner([string]$RunDir) {
+    $psi = [Diagnostics.ProcessStartInfo]::new($script:Pwsh)
+    foreach ($a in @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-RunWorker', $RunDir)) { $psi.ArgumentList.Add($a) }
+    if ($IsWindows) {
+        # ShellExecute starts it with no inherited handles: the caller's stdout pipe closes when this process exits.
+        $psi.UseShellExecute = $true
+        $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    }
+    else {
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    }
+    $p = [Diagnostics.Process]::Start($psi)
+    if (-not $IsWindows) { try { $p.StandardInput.Close() } catch { } }
+    $launch = @{ runnerPid = $p.Id; runnerStart = $p.StartTime.ToUniversalTime().ToString('o') }
+    Write-JsonFile (Join-Path $RunDir 'launch.json') $launch
+}
+
+function Test-RunnerAlive([string]$RunDir) {
+    $f = Join-Path $RunDir 'launch.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $false }
+    try { $l = Read-JsonFile $f } catch { return $false }
+    $p = Get-Process -Id ([int]$l.runnerPid) -ErrorAction SilentlyContinue
+    if (-not $p) { return $false }
+    try { return ($p.StartTime.ToUniversalTime().ToString('o') -eq [string]$l.runnerStart) } catch { return $true }
+}
+
+# Run ids whose codex process is still going: a pointer in <main>/.workflow/runs, no exit.json, a live runner.
+function Get-LiveRuns([string]$Main) {
+    $dir = Join-Path $Main '.workflow/runs'
+    $live = [Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -File)) {
+            if ($f.Name -notmatch $script:RunIdPattern) { continue }
+            try { $rd = ([IO.File]::ReadAllText($f.FullName, $script:Utf8)).Trim() } catch { continue }
+            if (-not $rd -or -not (Test-Path -LiteralPath (Join-Path $rd 'context.json'))) { continue }
+            if (Test-Path -LiteralPath (Join-Path $rd 'exit.json')) { continue }
+            if (Test-RunnerAlive $rd) { $live.Add($f.Name) }
+        }
+    }
+    return , @($live)
+}
+
+# $true when the run has ended (exit.json present, or the runner died and exit.json was written for it).
+function Wait-RunDone([string]$RunDir, [int]$WaitSec) {
+    $exitFile = Join-Path $RunDir 'exit.json'
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSec)
+    while ($true) {
+        if (Test-Path -LiteralPath $exitFile) { return $true }
+        if (-not (Test-RunnerAlive $RunDir)) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path -LiteralPath $exitFile) { return $true }
+            Save-ExitInfo $RunDir @{ code = $null; timedOut = $false; startError = $null; runnerError = 'the runner process ended without writing exit.json' }
+            return $true
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { return $false }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# Messages from error events, failed turns and error items, in order.
+function Read-Events([string]$Path) {
+    $res = @{ Session = $null; Messages = [Collections.Generic.List[string]]::new(); Count = 0 }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $res }
+    foreach ($line in [IO.File]::ReadLines($Path, $script:Utf8)) {
+        if (-not $line.Trim()) { continue }
+        try { $ev = ConvertFrom-JsonText $line } catch { continue }
+        if (-not ($ev -is [Collections.IDictionary])) { continue }
+        $res.Count++
+        switch ([string]$ev.type) {
+            'thread.started' { if (-not $res.Session -and $ev.thread_id) { $res.Session = [string]$ev.thread_id } }
+            'error' { if ($ev.message) { $res.Messages.Add([string]$ev.message) } }
+            'turn.failed' { if ($ev.error -is [Collections.IDictionary] -and $ev.error.message) { $res.Messages.Add([string]$ev.error.message) } }
+            default {
+                if ($ev.item -is [Collections.IDictionary] -and [string]$ev.item.type -eq 'error' -and $ev.item.message) { $res.Messages.Add([string]$ev.item.message) }
+            }
+        }
+    }
+    return $res
+}
+
+# Errors of $Value against the strict JSON-schema subset of envelope.schema.json (object, array, string, enum).
+function Test-Schema($S, $V, [string]$Path, $Errors) {
+    switch ([string]$S.type) {
+        'object' {
+            if (-not ($V -is [Collections.IDictionary])) { $Errors.Add("${Path}: not an object"); return }
+            $props = if ($S.properties -is [Collections.IDictionary]) { $S.properties } else { @{} }
+            $propNames = @($props.Keys)
+            foreach ($r in @($S.required)) { if (@($V.Keys) -cnotcontains [string]$r) { $Errors.Add("$Path.${r}: missing") } }
+            $closed = $S.Contains('additionalProperties') -and $S.additionalProperties -eq $false
+            foreach ($k in @($V.Keys)) {
+                if ($propNames -ccontains [string]$k) { Test-Schema $props[$k] $V[$k] "$Path.$k" $Errors }
+                elseif ($closed) { $Errors.Add("$Path.${k}: not allowed") }
+            }
+        }
+        'array' {
+            if ($null -eq $V -or $V -is [string] -or $V -is [Collections.IDictionary] -or -not ($V -is [Collections.IList])) { $Errors.Add("${Path}: not an array"); return }
+            $i = 0
+            foreach ($x in $V) { if ($S.items) { Test-Schema $S.items $x "$Path[$i]" $Errors }; $i++ }
+        }
+        'string' {
+            if (-not ($V -is [string])) { $Errors.Add("${Path}: not a string"); return }
+            if ($S.Contains('enum') -and @($S.enum) -cnotcontains $V) { $Errors.Add("${Path}: '$V' is not one of $(@($S.enum) -join ', ')") }
+        }
+        default { $Errors.Add("${Path}: schema type '$($S.type)' is not supported by the dispatcher") }
+    }
+}
+
+# The worktree's change against Base through a temporary index: partial.patch, the added-lines text and raw changes.
+# The worktree's own index is never touched. The worker's temp folder goes first: it is scratch, never part of the change.
+function Get-WorktreeDiff([string]$Wt, [string]$Base, [string]$RunDir) {
+    $res = @{ Text = ''; Changes = @(); Patch = $null }
+    Remove-Item -LiteralPath (Join-Path $Wt '.tmp-codex') -Recurse -Force -ErrorAction SilentlyContinue
+    $idxPath = (Invoke-GitOrThrow $Wt @('rev-parse', '--path-format=absolute', '--git-path', 'index')).Trim()
+    $tmpIdx = Join-Path $RunDir 'index.tmp'
+    if (Test-Path -LiteralPath $idxPath -PathType Leaf) { Copy-Item -LiteralPath $idxPath -Destination $tmpIdx -Force }
+    $envAdd = @{ GIT_INDEX_FILE = $tmpIdx }
+    $opts = @('--no-ext-diff', '--no-textconv', '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/')
+    $tmpText = Join-Path $RunDir 'diff.tmp'
+    try {
+        [void](Invoke-GitOrThrow $Wt @('add', '-A', '--', '.') $envAdd)
+        [void](Invoke-GitOrThrow $Wt (@('diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames') + $opts + @($Base, "--output=$tmpText")) $envAdd)
+        $tokens = [IO.File]::ReadAllText($tmpText, $script:Utf8) -split "`0"
+        $changes = @(for ($i = 0; $i -lt $tokens.Count - 1; $i++) {
+                $m = [regex]::Match($tokens[$i].Trim(), '^:\d+ (\d+) [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$')
+                if (-not $m.Success) { continue }
+                $i++
+                [pscustomobject]@{ Path = $tokens[$i]; Status = $m.Groups[3].Value; Mode = $m.Groups[1].Value; Blob = $m.Groups[2].Value }
+            })
+        $res.Changes = $changes
+        if ($changes.Count) {
+            [void](Invoke-GitOrThrow $Wt (@('diff', '--cached', '--text', '--unified=0') + $opts + @($Base, "--output=$tmpText")) $envAdd)
+            $res.Text = [IO.File]::ReadAllText($tmpText, $script:Utf8)
+            $patch = Join-Path $RunDir 'partial.patch'
+            [void](Invoke-GitOrThrow $Wt (@('diff', '--cached', '--binary', '--full-index') + $opts + @($Base, "--output=$patch")) $envAdd)
+            $res.Patch = $patch
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $tmpIdx, $tmpText -Force -ErrorAction SilentlyContinue
+    }
+    return $res
+}
+
+# The first message (events first, then stderr) that matches any of the patterns, as { Match; Text }, or $null.
+function Find-PatternHit([string[]]$Patterns, [string[]]$Texts) {
+    foreach ($t in $Texts) {
+        if (-not $t) { continue }
+        foreach ($p in $Patterns) {
+            if (-not $p) { continue }
+            $m = Test-RxMatch $p $t
+            if ($m.Success) { return @{ Match = $m; Text = $t } }
+        }
+    }
+    return $null
+}
+
+# reset_at from the limit message per vendors.json reset_patterns (local time), else now + cooldown_minutes.
+function Get-ResetAt($Codex, [string]$Text) {
+    $now = [DateTimeOffset]::Now
+    foreach ($rp in @($Codex.reset_patterns)) {
+        $m = Test-RxMatch ([string]$rp.regex) $Text
+        if (-not $m.Success) { continue }
+        switch ([string]$rp.kind) {
+            'at' {
+                $when = [regex]::Replace($m.Groups['when'].Value, '[\s\u00A0\u202F]+', ' ').Trim()
+                if ($rp.strip) { $when = (New-Rx ([string]$rp.strip)).Replace($when, '') }
+                foreach ($f in @($rp.formats)) {
+                    $dt = [DateTime]::MinValue
+                    if ([DateTime]::TryParseExact($when, [string]$f, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$dt)) {
+                        if ([string]$f -notmatch 'y') {
+                            $dt = [DateTime]::Today.Add($dt.TimeOfDay)
+                            if ($dt -le $now.LocalDateTime) { $dt = $dt.AddDays(1) }
+                        }
+                        return [DateTimeOffset]::new([DateTime]::SpecifyKind($dt, [DateTimeKind]::Local))
+                    }
+                }
+            }
+            'in' {
+                $n = [double]::Parse($m.Groups['n'].Value, [Globalization.CultureInfo]::InvariantCulture)
+                $sec = if ($m.Groups['u'].Value -eq 'ms') { $n / 1000 } else { $n }
+                return $now.AddSeconds([Math]::Max(1, $sec))
+            }
+            'later' { return $now.AddMinutes([double]$(if ($rp.cooldown_minutes) { $rp.cooldown_minutes } else { $Codex.cooldown_minutes })) }
+        }
+    }
+    return $now.AddMinutes([double]$Codex.cooldown_minutes)
+}
+
+function Invoke-TestRerun($Ctx, [string]$RunDir) {
+    $log = Join-Path $RunDir 'test.log'
+    $envMap = Get-ChildEnv ([string]$Ctx.tmpDir)
+    New-Item -ItemType Directory -Force ([string]$Ctx.tmpDir) | Out-Null
+    $exe = [string]$Ctx.testExe
+    $rest = @($Ctx.testArgv | Select-Object -Skip 1)
+    # codex sandbox needs an absolute exe it can start; a WindowsApps package or alias path fails there (P4).
+    $useSandbox = [bool]$Ctx.sandboxAvailable -and $exe -notmatch '(?i)[\\/]WindowsApps[\\/]'
+    $timeout = [int][Math]::Max(60, [Math]::Min([double]$Ctx.totalTimeoutSec, 1800))
+    if ($useSandbox) {
+        $profileArgs = if ($Ctx.denyProfile) { @($Ctx.denySandboxArgs | Where-Object { $_ }) + @('-P', [string]$Ctx.denyProfile) } else { @('-P', ':workspace') }
+        $argv = @('sandbox') + $profileArgs + @('-C', [string]$Ctx.wt, '--', $exe) + $rest
+        $r = Invoke-Proc -Exe ([string]$Ctx.exe) -Argv $argv -Cwd ([string]$Ctx.wt) -EnvMap $envMap -TimeoutSec $timeout
+        $where = 'codex sandbox'
+    }
+    else {
+        $r = Invoke-Proc -Exe $exe -Argv $rest -Cwd ([string]$Ctx.wt) -EnvMap $envMap -TimeoutSec $timeout
+        $where = 'host'
+    }
+    $head = "# argv: $(@($Ctx.testArgv) | ConvertTo-Json -Compress)`n# where: $where`n# exit: $($r.Code) timedOut: $($r.TimedOut) startError: $($r.StartError)`n"
+    [IO.File]::WriteAllText($log, $head + $r.Out + "`n# stderr`n" + $r.Err, $script:Utf8)
+    return @{ Code = $r.Code; TimedOut = $r.TimedOut; StartError = $r.StartError; Where = $where; Log = $log }
+}
+
+function Get-RunEnvelope([string]$RunDir) {
+    $ctx = Read-JsonFile (Join-Path $RunDir 'context.json')
+    $exitInfo = Read-JsonFile (Join-Path $RunDir 'exit.json')
+    $cfg = Read-Vendors ([string]$ctx.main)
+    $codex = $cfg.vendors.codex
+    $wt = [string]$ctx.wt
+    $E = New-Envelope
+    $E.Model = "$($ctx.model)/$($ctx.effort)"
+    $eventsPath = Join-Path $RunDir 'events.jsonl'
+    if (Test-Path -LiteralPath $eventsPath) { $E.Events = $eventsPath }
+    $attemptText = if ($ctx.budget) { "$($ctx.attempt)/$($ctx.budget)" } else { [string]$ctx.attempt }
+    $partialNote = "worktree left as is: $wt"
+
+    $ev = Read-Events $eventsPath
+    if ($ev.Session -and $ev.Session -match '^[0-9A-Za-z-]{1,80}$') { $E.Session = $ev.Session }
+    $stderrPath = Join-Path $RunDir 'stderr.txt'
+    $stderrText = ''
+    if (Test-Path -LiteralPath $stderrPath) {
+        $stderrText = [IO.File]::ReadAllText($stderrPath, $script:Utf8)
+        if ($stderrText.Length -gt 1MB) { $stderrText = $stderrText.Substring($stderrText.Length - 1MB) }
+    }
+    $texts = @($ev.Messages) + @($stderrText)
+
+    # The worker's envelope, schema-checked.
+    $result = $null
+    $invalid = [Collections.Generic.List[string]]::new()
+    $resultPath = Join-Path $RunDir 'result.json'
+    if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) { $invalid.Add('no result.json (codex -o)') }
+    else {
+        try { $result = Read-JsonFile $resultPath } catch { $invalid.Add('result.json is not JSON') }
+        if ($null -ne $result) {
+            $schema = Read-JsonFile (Join-Path ([string]$ctx.main) '.claude/vendors/envelope.schema.json')
+            Test-Schema $schema $result '$' $invalid
+        }
+    }
+    $valid = ($invalid.Count -eq 0)
+
+    # Row 3: what the worker really changed, and whether any of it is refused.
+    $after = Get-WtStatus $wt
+    $before = if ($ctx.before -is [Collections.IDictionary]) { $ctx.before } else { @{} }
+    $actual = @(Get-ChangedPaths $before $after)
+    $refused = [Collections.Generic.List[string]]::new()
+    $diff = Get-WorktreeDiff $wt ([string]$ctx.base) $RunDir
+    foreach ($p in @(Find-AddedSecrets $diff.Text)) { $refused.Add($p) }
+    foreach ($p in @(Find-ForbiddenFiles $wt $diff.Changes)) { $refused.Add($p) }
+    $always = @($cfg.always_refused)
+    $protected = @($cfg.protected_paths)
+    $scope = @($ctx.scope)
+    foreach ($p in $actual) {
+        if (Test-PathListed $p $always) { $refused.Add("$p - workers never write .workflow/") }
+        elseif (Test-PathListed $p $script:GeneratedPaths) { $refused.Add("$p - generated output; the main session regenerates it") }
+        elseif ((Test-PathListed $p $protected) -and -not (Test-PathListed $p $scope)) { $refused.Add("$p - protected path not in Files-in-scope") }
+    }
+    $ignoredNow = Get-IgnoredEntries $wt -Files -Pathspec $always
+    if ($null -eq $ignoredNow) { $refused.Add('.workflow/ - the ignored-file check failed; the worktree cannot be cleared') }
+    else {
+        $was = @($ctx.beforeIgnored)
+        foreach ($p in $ignoredNow) { if ($was -notcontains $p) { $refused.Add("$p - workers never write .workflow/ (ignored file)") } }
+    }
+
+    $timedOut = [bool]$exitInfo.timedOut
+    $startError = [string]$exitInfo.startError
+    $runnerError = [string]$exitInfo.runnerError
+    $runFailed = $timedOut -or $startError -or $runnerError -or ($null -eq $exitInfo.code) -or ([int]$exitInfo.code -ne 0) -or -not $valid
+    $statusPath = Get-StatusPath ([string]$ctx.main)
+    $changedLines = @(foreach ($p in $actual) { "${p}: partial worker change, not reviewed" })
+    $patchNote = if ($diff.Patch) { "partial.patch: $($diff.Patch)" } else { $null }
+
+    # Row 3
+    if ($refused.Count) {
+        $E.Status = 'Failed'
+        $E.Summary = "worker diff refused ($($refused.Count) finding(s)); nothing may be applied from this worktree"
+        foreach ($r in $refused) { $E.Refused.Add($r) }
+        foreach ($c in $changedLines) { $E.Changed.Add($c) }
+        $E.Attempts = $attemptText
+        $E.Limitations.Add($partialNote); if ($patchNote) { $E.Limitations.Add($patchNote) }
+        $E.NotVerified.Add('test re-run skipped: the diff was refused')
+        $E.Next = 'remove the refused change (new worktree), fix the brief scope, then dispatch again'
+        return $E
+    }
+    $msgTexts = @($texts | Where-Object { $_ })
+    # Row 4
+    if ($runFailed) {
+        $hit = Find-PatternHit @($codex.limit_patterns) $msgTexts
+        if ($hit) {
+            $reset = Get-ResetAt $codex $hit.Text
+            $entry = $null
+            try { $entry = Update-VendorStatus $statusPath 'codex' @{ state = 'exhausted'; reset_at = (Format-Time $reset); class = 'limit'; source = "run:$($ctx.runId)" } }
+            catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
+            $until = if ($entry -and $entry.reset_at) { [string]$entry.reset_at } else { Format-Time $reset }
+            $doc = Read-StatusDoc $statusPath
+            $E.Status = 'Blocked'
+            $E.Summary = "vendor exhausted until $until"
+            foreach ($c in $changedLines) { $E.Changed.Add($c) }
+            $E.NotVerified.Add('the worker stopped at the usage limit')
+            $E.Attempts = '0 (quota) - not counted'
+            $E.Limitations.Add($partialNote); if ($patchNote) { $E.Limitations.Add($patchNote) }
+            $E.NextVendor = Get-NextVendor $cfg ([string]$ctx.chain) $doc
+            $E.Next = 'Next-vendor in the same worktree, brief adds Partial state from codex: <Changed> (routing.md Stop rule)'
+            return $E
+        }
+        # Row 5
+        $hit = Find-PatternHit @($codex.model_missing_patterns) $msgTexts
+        if ($hit) {
+            $id = if ($hit.Match.Groups['model'].Success -and $hit.Match.Groups['model'].Value) { $hit.Match.Groups['model'].Value } else { [string]$ctx.model }
+            $E.Status = 'Blocked'
+            $E.Summary = "model retired: $id"
+            $E.NotVerified.Add('codex refused the model before any work')
+            $E.Attempts = '0 - not counted (model retired)'
+            $E.NeedsMainGd = "codex model $id is not available: update tiers or chains in .claude/vendors/vendors.json"
+            $E.Next = 'main GD edits .claude/vendors/vendors.json'
+            $E.NextVendor = 'none'
+            return $E
+        }
+        # Row 6
+        $class = $null
+        if ($startError) { $class = 'start' }
+        else {
+            $order = if ($codex.unavailable_order) { @($codex.unavailable_order) } else { @('auth', 'server', 'network') }
+            foreach ($c in $order) {
+                if ($codex.unavailable_patterns -and $codex.unavailable_patterns.Contains($c) -and (Find-PatternHit @($codex.unavailable_patterns[$c]) $msgTexts)) { $class = [string]$c; break }
+            }
+        }
+        if ($class) {
+            $reset = [DateTimeOffset]::Now.AddMinutes([double]$codex.cooldown_minutes)
+            try { [void](Update-VendorStatus $statusPath 'codex' @{ state = 'unavailable'; reset_at = (Format-Time $reset); class = $class; source = "run:$($ctx.runId)" }) }
+            catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
+            $doc = Read-StatusDoc $statusPath
+            $E.Status = 'Blocked'
+            $E.Summary = "vendor unavailable: $class"
+            foreach ($c in $changedLines) { $E.Changed.Add($c) }
+            $E.NotVerified.Add($(if ($startError) { "codex did not start: $startError" } else { 'codex stopped before a result' }))
+            $E.Attempts = "0 - not counted (vendor unavailable: $class)"
+            if ($class -eq 'auth') { $E.NeedsMainGd = 'run codex login' }
+            if ($class -eq 'start') { $E.NeedsMainGd = 'install codex' }
+            if ($patchNote) { $E.Limitations.Add($patchNote) }
+            $E.NextVendor = Get-NextVendor $cfg ([string]$ctx.chain) $doc
+            $E.Next = 'Next-vendor in the same worktree (routing.md Stop rule)'
+            return $E
+        }
+    }
+    # Row 7
+    if ($timedOut) {
+        $E.Status = 'Failed'
+        $E.Summary = 'worker timed out'
+        foreach ($c in $changedLines) { $E.Changed.Add($c) }
+        $E.Attempts = $attemptText
+        $E.Limitations.Add("total cap $($ctx.totalTimeoutSec) s reached; the codex process tree was killed")
+        $E.Limitations.Add($partialNote); if ($patchNote) { $E.Limitations.Add($patchNote) }
+        $E.NotVerified.Add('no envelope: the run was killed')
+        $E.Next = 'split the step or raise vendors.codex.total_timeout_min, then dispatch again'
+        return $E
+    }
+    # Row 8
+    if ($runnerError -or -not $valid) {
+        $E.Status = 'Failed'
+        $E.Summary = 'worker returned no valid envelope'
+        foreach ($c in $changedLines) { $E.Changed.Add($c) }
+        $E.Attempts = $attemptText
+        if ($runnerError) { $E.Limitations.Add("runner: $runnerError") }
+        foreach ($x in @($invalid | Select-Object -First 6)) { $E.Limitations.Add("envelope: $x") }
+        if ($null -ne $exitInfo.code) { $E.Limitations.Add("codex exit code $($exitInfo.code)") }
+        $E.Limitations.Add($partialNote); if ($patchNote) { $E.Limitations.Add($patchNote) }
+        $E.Next = 'read events.jsonl and stderr.txt in the run folder, then dispatch again'
+        return $E
+    }
+
+    # Rows 9 and 10: the worker's envelope, checked against git and re-run.
+    $ws = [string]$result.status
+    $E.Status = $ws
+    foreach ($c in @($result.changed)) { $E.Changed.Add("$(ConvertTo-OneLine $c.path 400): $(ConvertTo-OneLine $c.what)") }
+    foreach ($v in @($result.verified)) { $E.Verified.Add("$(ConvertTo-OneLine $v.check 400): $(ConvertTo-OneLine $v.result)") }
+    foreach ($x in @($result.not_verified)) { $E.NotVerified.Add([string]$x) }
+    $E.Attempts = [string]$result.attempts
+    foreach ($x in @($result.assumptions)) { $E.Assumptions.Add([string]$x) }
+    foreach ($x in @($result.limitations)) { $E.Limitations.Add([string]$x) }
+    foreach ($x in @($result.out_of_scope)) { $E.OutOfScope.Add([string]$x) }
+    foreach ($x in @($result.fixes)) { $E.Fixes.Add([string]$x) }
+    $E.NeedsMainGd = [string]$result.needs_main_gd
+    $E.Next = [string]$result.next
+    $E.Infeasible = [string]$result.infeasible
+    foreach ($x in @($result.extras)) {
+        $label = ConvertTo-OneLine $x.label 40
+        if ($label -cnotmatch '^[A-Za-z][A-Za-z0-9 -]{0,39}$') { $label = 'Worker-extra' }
+        elseif (@($script:ReservedLabels | Where-Object { $_ -ieq $label }).Count) { $label = "Worker-$label" }
+        $E.Extras.Add("${label}: $(ConvertTo-OneLine $x.text)")
+    }
+    $findings = [Collections.Generic.List[string]]::new()
+
+    $claimed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($c in @($result.changed)) { $p = ConvertTo-RelPath ([string]$c.path) $wt; if ($p) { [void]$claimed.Add($p) } }
+    $actualSet = [Collections.Generic.HashSet[string]]::new([string[]]$actual, [StringComparer]::OrdinalIgnoreCase)
+    $notChanged = @($claimed | Where-Object { -not $actualSet.Contains($_) } | Sort-Object)
+    $notClaimed = @($actual | Where-Object { -not $claimed.Contains($_) })
+    if ($notChanged.Count -or $notClaimed.Count) {
+        $findings.Add('changed list differs from git status')
+        $E.Verified.Add("dispatcher changed vs git status: fail - claimed but not changed: $(Format-Items $notChanged ', '); changed but not claimed: $(Format-Items $notClaimed ', ')")
+    }
+    else { $E.Verified.Add("dispatcher changed vs git status: pass ($($actual.Count) path(s))") }
+    $outside = @($actual | Where-Object { -not (Test-PathListed $_ $scope) })
+    if ($outside.Count) {
+        $findings.Add('path outside Files-in-scope')
+        $E.Verified.Add("dispatcher Files-in-scope: fail - outside: $(Format-Items $outside ', ')")
+    }
+    else { $E.Verified.Add('dispatcher Files-in-scope: pass') }
+    $E.Verified.Add('dispatcher diff secret and protected-path scan: pass')
+
+    if ($ctx.testArgv) {
+        if ($ws -eq 'Done') {
+            $t = Invoke-TestRerun $ctx $RunDir
+            if ($t.Code -eq 0) { $E.Verified.Add("dispatcher test re-run ($($t.Where)): pass - exit 0, log $($t.Log)") }
+            else {
+                $why = if ($t.TimedOut) { 'timed out' } elseif ($t.StartError) { "did not start: $($t.StartError)" } else { "exit $($t.Code)" }
+                $findings.Add("Test-command re-run failed ($why)")
+                $E.Verified.Add("dispatcher test re-run ($($t.Where)): fail - $why, log $($t.Log)")
+            }
+        }
+        else { $E.NotVerified.Add("dispatcher test re-run skipped: worker status $ws") }
+    }
+    else { $E.NotVerified.Add("no Test-command $script:EmDash verified by the main-session check after apply") }
+    if ($ctx.restore) { $E.Verified.Add("dispatcher dotnet restore before the run: exit $($ctx.restore.code), log $($ctx.restore.log)") }
+
+    $denyPaths = @($ctx.denyPaths | Where-Object { $_ })
+    if ($denyPaths.Count) {
+        $lost = @(foreach ($p in $denyPaths) { $ok = Test-DenyAce ([string]$p) ([string]$ctx.denyPrincipal); if ($ok -eq $false) { [string]$p } })
+        if (-not $IsWindows) { $E.NotVerified.Add('read-deny ACE check: Windows only') }
+        elseif ($lost.Count) {
+            $findings.Add("read-deny ACE lost on $($lost -join ', ')")
+            $E.Verified.Add("dispatcher read-deny ACE ($($ctx.denyPrincipal)): fail - missing after the run on $($lost -join ', ')")
+        }
+        else { $E.Verified.Add("dispatcher read-deny ACE ($($ctx.denyPrincipal)): pass on $($denyPaths.Count) path(s)") }
+    }
+
+    $summary = ConvertTo-OneLine $result.summary
+    if ($findings.Count) {
+        if ($ws -eq 'Done') { $E.Status = 'Partial' }
+        $E.Summary = "Dispatcher: $($findings -join '; '). Worker: $summary"
+        if ($patchNote) { $E.Limitations.Add($patchNote) }
+    }
+    else { $E.Summary = $summary }
+    return $E
+}
+
+# Waits for the run, then post-checks it once (post.lock) and prints its envelope. Never returns.
+function Complete-Run([string]$RunDir, [string]$RunId, [int]$WaitSec) {
+    $envFile = Join-Path $RunDir 'envelope.txt'
+    if (Test-Path -LiteralPath $envFile) { [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSec)
+    if (-not (Wait-RunDone $RunDir $WaitSec)) { [Console]::Out.WriteLine("Running: $RunId"); exit 3 }
+    $lock = Join-Path $RunDir 'post.lock'
+    while ($true) {
+        if (Test-Path -LiteralPath $envFile) { [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
+        try { $fs = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $fs.Dispose(); break }
+        catch [IO.IOException], [UnauthorizedAccessException] { }
+        try { if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lock)).TotalSeconds -gt 900) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; continue } } catch { }
+        if ([DateTime]::UtcNow -ge $deadline) { [Console]::Out.WriteLine("Running: $RunId"); exit 3 }
+        Start-Sleep -Milliseconds 250
+    }
+    $script:PostLock = $lock
+    try { $E = Get-RunEnvelope $RunDir }
+    catch { Stop-Internal "post-check failed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)); the worktree is unreviewed" $RunDir }
+    try {
+        $ctx = Read-JsonFile (Join-Path $RunDir 'context.json')
+        Remove-Item -LiteralPath (Join-Path ([string]$ctx.wt) '.tmp-codex') -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    catch { }
+    Write-Final $E 0 $RunDir
+}
+
+# =================================================================================================================
+# Modes
+# =================================================================================================================
+
+function Invoke-BriefMode([int]$WaitSec) {
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -BriefFile from inside the main checkout or one of its worktrees' }
+    $cfg = Get-VendorsOrStop $main
+    $codex = $cfg.vendors.codex
+    $briefPath = [IO.Path]::GetFullPath($BriefFile, (Get-Location).ProviderPath)
+    if (-not (Test-Path -LiteralPath $briefPath -PathType Leaf)) { Stop-Usage "no brief file at $briefPath" }
+    if ((Get-Item -LiteralPath $briefPath).Length -gt 512KB) { Stop-Usage "the brief file is over 512 KB: $briefPath" }
+    $briefText = [IO.File]::ReadAllText($briefPath, $script:Utf8) -replace "`r`n", "`n"
+    $b = Read-Brief $briefText
+    $roleCfg = Get-RoleCfg $cfg $b.Role
+    $chainName = Get-ChainName $cfg $b.Role $b.Step
+    $runId = New-RunId
+    $runDir = [IO.Path]::GetFullPath((Join-Path $main (".workflow/evidence/{0}/attempt-{1}/{2}-codex-{3}" -f $b.Folder, $b.Attempt, $b.Role, $runId)))
+    New-Item -ItemType Directory -Force $runDir | Out-Null
+    $budget = if ($b.Budget) { $b.Budget } else { '?' }
+    $notCounted = { param($why) "0/$budget - not counted ($why)" }
+
+    $E = New-Envelope
+    $E.Status = 'Blocked'
+    $E.NotVerified.Add('codex not started')
+    $statusPath = Get-StatusPath $main
+    $doc = Read-StatusDoc $statusPath
+    if (-not $doc) {
+        $E.Summary = 'vendor-status.json is unreadable'
+        $E.Refused.Add("$statusPath is not a vendor status document")
+        $E.Attempts = & $notCounted 'vendor status'
+        $E.NeedsMainGd = 'repair it with -SetStatus codex=ok (rewrites the file) or delete it'
+        Write-Final $E 0 $runDir
+    }
+
+    # Row 1: vendor state before start.
+    $cs = Get-EffectiveState $doc 'codex'
+    if ($cs -ne 'ok') {
+        $entry = Get-VendorEntry $doc 'codex'
+        $E.Summary = switch ($cs) {
+            'off' { 'vendor off' }
+            'exhausted' { "vendor exhausted until $($entry.reset_at)" }
+            'unavailable' { "vendor unavailable: $(if ($entry.class) { $entry.class } else { 'unknown' }) until $($entry.reset_at)" }
+            default { "vendor state $cs" }
+        }
+        $E.Attempts = & $notCounted "codex $cs"
+        $E.NextVendor = Get-NextVendor $cfg $chainName $doc
+        $E.Next = 'Next-vendor in the same worktree (routing.md Stop rule)'
+        Write-Final $E 0 $runDir
+    }
+
+    # Row 2: pre-start refusals (AC17).
+    $refusals = [Collections.Generic.List[string]]::new()
+    $eligibility = Get-Ineligible $cfg $b.Role $b.Size $b.Risk
+    $model = $null; $effort = $null
+    if ($eligibility) { $refusals.Add($eligibility) }
+    else {
+        $tier = Get-CodexTier $cfg $main $b.Role
+        if ($b.ModelOverride) {
+            $allowed = $false
+            if ($tier -and $tier.model -eq $b.ModelOverride -and $tier.effort -eq $b.EffortOverride) { $allowed = $true }
+            foreach ($e in @($cfg.chains[$chainName])) {
+                if ($e.vendor -eq 'codex' -and $e.model -eq $b.ModelOverride -and $e.effort -eq $b.EffortOverride) {
+                    if ($e.downgrade -and -not $b.Downgrade) { $refusals.Add("Vendor: codex $($b.ModelOverride)/$($b.EffortOverride) is a downgrade entry: the brief needs Downgrade-approved: D-### (routing.md Stop rule)") }
+                    $allowed = $true
+                }
+            }
+            if (-not $allowed) { $refusals.Add("Vendor: codex $($b.ModelOverride)/$($b.EffortOverride) is neither the role's tier nor a $chainName chain entry") }
+            $model = $b.ModelOverride; $effort = $b.EffortOverride
+        }
+        elseif ($tier) { $model = $tier.model; $effort = $tier.effort }
+        else { $refusals.Add("no codex tier for $($b.Role): add tier to its vendors.json role or model: to its agent file") }
+    }
+    foreach ($x in @($model, $effort)) { if ($x -and $x -cnotmatch '^[A-Za-z0-9._-]+$') { $refusals.Add("model or effort '$x' holds characters codex does not take") } }
+    if ($model) { $E.Model = "$model/$effort" }
+
+    $wt = $b.Worktree
+    $wtProblem = $null
+    if (-not (Test-Path -LiteralPath $wt -PathType Container)) { $wtProblem = "Worktree: $wt is not a folder" }
+    else {
+        $r = Invoke-Git $wt @('rev-parse', '--path-format=absolute', '--git-common-dir', '--git-dir', '--show-toplevel')
+        $l = @($r.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($r.Code -ne 0 -or $l.Count -ne 3) { $wtProblem = "Worktree: $wt is not a git checkout" }
+        elseif ((ConvertTo-NormPath $l[0]) -ieq (ConvertTo-NormPath $l[1])) { $wtProblem = "Worktree: $wt is a main checkout, not a linked worktree" }
+        elseif ((ConvertTo-NormPath (Split-Path $l[0] -Parent)) -ine (ConvertTo-NormPath $main)) { $wtProblem = "Worktree: $wt is not a linked worktree of $main" }
+        elseif ((ConvertTo-NormPath $l[2]) -ine (ConvertTo-NormPath $wt)) { $wtProblem = "Worktree: $wt is not the top of its worktree ($($l[2]))" }
+    }
+    $baseSha = $null
+    if ($wtProblem) { $refusals.Add($wtProblem) }
+    else {
+        $baseSha = Resolve-Commit $main $b.Base
+        $head = Resolve-Commit $wt 'HEAD'
+        if (-not $baseSha) { $refusals.Add("Base: $($b.Base) is not a commit in $main") }
+        elseif ($head -ne $baseSha) { $refusals.Add("worktree HEAD $head is not Base $baseSha") }
+        $dirty = @((Get-WtStatus $wt).Keys | Sort-Object)
+        if ($dirty.Count -and $b.Attempt -eq 1 -and -not $b.PartialState) {
+            $refusals.Add("worktree is dirty on attempt 1 without 'Partial state from': $(Format-Items @($dirty | Select-Object -First 5) ', ')")
+        }
+    }
+    $mainDeny = [Collections.Generic.List[string]]::new()
+    foreach ($place in @(@{ Root = $wt; Label = 'worktree'; Skip = [bool]$wtProblem }, @{ Root = $main; Label = 'main checkout'; Skip = $false })) {
+        if ($place.Skip) { continue }
+        $entries = Get-IgnoredEntries $place.Root
+        if ($null -eq $entries) { $refusals.Add("the ignored-file scan of the $($place.Label) failed"); continue }
+        # --directory collapses a wholly ignored folder: open every one that is not an Editor cache, so a keystore in
+        # an ignored keys/ folder is still seen.
+        $expanded = [Collections.Generic.List[string]]::new()
+        foreach ($p in $entries) {
+            if (-not $p.EndsWith('/') -or $p -match $script:EditorCacheRegex) { $expanded.Add($p); continue }
+            $inner = Get-IgnoredEntries $place.Root -Files -Pathspec @($p)
+            if ($null -eq $inner) { $refusals.Add("the ignored-file scan of $p in the $($place.Label) failed"); continue }
+            foreach ($q in $inner) { $expanded.Add($q) }
+        }
+        $entries = $expanded
+        foreach ($p in $entries) {
+            $hit = ($p -match $script:SecretPathRegex) -or ($p -match $script:EditorCacheRegex)
+            if (-not $hit) { continue }
+            # D-020: in the main checkout they are read-denied for the run; in the worktree (never tracked there) refused.
+            if ($place.Label -eq 'main checkout') { $mainDeny.Add($p); continue }
+            if ($p -match $script:SecretPathRegex) { $refusals.Add("ignored secret-path file in the $($place.Label): $p") }
+            else { $refusals.Add("ignored Editor cache in the $($place.Label): $p") }
+        }
+    }
+    $source = Get-RoleSource $main $b.Role $roleCfg
+    if (-not $source -and -not $eligibility) { $refusals.Add("no role body for $($b.Role): .claude/agents/$($b.Role).md or a vendors.json body file") }
+    if ($refusals.Count) {
+        $E.Summary = "codex not started: $($refusals.Count) pre-start refusal(s)"
+        foreach ($x in $refusals) { $E.Refused.Add($x) }
+        $E.Attempts = & $notCounted 'pre-start refusal'
+        if ($eligibility) {
+            $E.NextVendor = if ((Get-EffectiveState $doc 'claude') -ne 'stop') { 'claude' } else { 'none' }
+            $E.Next = 'route the step to claude (routing.md Dispatch)'
+        }
+        else { $E.Next = 'fix the brief, the worktree or the ignored files, then dispatch again' }
+        Write-Final $E 0 $runDir
+    }
+
+    # Row 2: the prompt is the egress point: scan it whole.
+    $prompt = New-Prompt $b.Role $source $wt $briefText
+    $hits = @(Find-Secrets $prompt)
+    if ($hits.Count) {
+        $E.Summary = 'codex not started: the prompt holds a secret'
+        foreach ($h in $hits) { $E.Refused.Add("secret in brief: $h") }
+        $E.Attempts = & $notCounted 'secret in brief'
+        $E.Next = 'remove the secret from the brief (cite a secret-store id), then dispatch again'
+        Write-Final $E 0 $runDir
+    }
+
+    $testExe = $null
+    if ($b.TestArgv) {
+        $name = $b.TestArgv[0]
+        $baseName = if ($name -match '(?i)\.exe$') { $name.Substring(0, $name.Length - 4) } else { $name }
+        if ($name -match '[\\/]' -or @($cfg.test_exes) -notcontains $baseName) {
+            $E.Summary = 'codex not started: Test-command exe is not allowed'
+            $E.Refused.Add("Test-command exe '$name' is not in vendors.json test_exes ($(@($cfg.test_exes) -join ', '))")
+            $E.Attempts = & $notCounted 'Test-command'
+            $E.Next = 'fix the Test-command, then dispatch again'
+            Write-Final $E 0 $runDir
+        }
+        $cmd = Get-Command $baseName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) {
+            $E.Summary = 'codex not started: Test-command exe not found'
+            $E.Refused.Add("Test-command exe '$baseName' is not on PATH on this host")
+            $E.Attempts = & $notCounted 'Test-command'
+            $E.Next = 'install the test runner or drop the Test-command, then dispatch again'
+            Write-Final $E 0 $runDir
+        }
+        $testExe = $cmd.Source
+    }
+
+    # Hook trust (D-015): only after vendor-sync -Check confirms the generated hooks are unmodified.
+    $vsync = Join-Path $main '.claude/tools/vendor-sync.ps1'
+    $vsOk = $false; $vsWhy = "$vsync is missing"
+    if (Test-Path -LiteralPath $vsync -PathType Leaf) {
+        $r = Invoke-Proc -Exe $script:Pwsh -Argv @('-NoProfile', '-NonInteractive', '-File', $vsync, '-Root', $main, '-Check') -Cwd $main -TimeoutSec 180
+        if ($r.Code -eq 0) { $vsOk = $true }
+        else {
+            $first = @(($r.Out + "`n" + $r.Err) -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -First 1)
+            $vsWhy = "vendor-sync.ps1 -Check exited $(if ($r.TimedOut) { 'by timeout' } else { $r.Code })$(if ($first) { ": $($first[0])" })"
+        }
+    }
+    if (-not $vsOk) {
+        $E.Summary = 'codex not started: the generated Codex hooks are not confirmed (D-015)'
+        $E.Refused.Add("hook trust: $vsWhy")
+        $E.Attempts = & $notCounted 'hook trust'
+        $E.Next = 'main session runs vendor-sync.ps1, then dispatches again'
+        Write-Final $E 0 $runDir
+    }
+
+    $chainDoc = $doc
+    $exe = Resolve-VendorExe $codex
+    $loginEnv = Get-ChildEnv $null
+    $login = $null
+    if (-not $exe.Problem) {
+        $largs = @($codex.login_check | Select-Object -Skip 1)
+        if (-not $largs.Count) { $largs = @('login', 'status') }
+        $login = Invoke-Proc -Exe $exe.Path -Argv $largs -Cwd $main -EnvMap $loginEnv -TimeoutSec 60
+        if ($login.StartError) { $exe.Problem = "codex did not start: $($login.StartError)" }
+    }
+    if ($exe.Problem) {
+        $reset = [DateTimeOffset]::Now.AddMinutes([double]$codex.cooldown_minutes)
+        try { [void](Update-VendorStatus $statusPath 'codex' @{ state = 'unavailable'; reset_at = (Format-Time $reset); class = 'start'; source = "run:$runId" }) }
+        catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
+        $chainDoc = Read-StatusDoc $statusPath
+        $E.Summary = 'vendor unavailable: start'
+        $E.Refused.Add($exe.Problem)
+        $E.Attempts = & $notCounted 'vendor unavailable: start'
+        $E.NeedsMainGd = 'install codex'
+        $E.NextVendor = Get-NextVendor $cfg $chainName $chainDoc
+        $E.Next = 'Next-vendor in the same worktree (routing.md Stop rule)'
+        Write-Final $E 0 $runDir
+    }
+    if ($login.TimedOut -or $login.Code -ne 0) {
+        $E.Summary = 'vendor unavailable: auth'
+        $E.Verified.Add("codex login status: $(if ($login.TimedOut) { 'timed out' } else { "exit $($login.Code)" })")
+        $E.Attempts = & $notCounted 'vendor unavailable: auth'
+        $E.NeedsMainGd = 'run codex login'
+        $E.NextVendor = Get-NextVendor $cfg $chainName $doc
+        $E.Next = 'tell the main GD; Next-vendor in the same worktree meanwhile (routing.md Stop rule)'
+        Write-Final $E 0 $runDir
+    }
+
+    # Read deny (D-016, D-017, D-020): home paths plus main-checkout caches and secret files, on every workspace-write run.
+    $sandboxMode = if ($roleCfg.sandbox) { [string]$roleCfg.sandbox } else { 'workspace-write' }
+    if ($sandboxMode -notin 'workspace-write', 'read-only') { Stop-Internal "vendors.json role $($b.Role) sandbox '$sandboxMode' is neither workspace-write nor read-only" $runDir }
+    $deny = Get-ReadDeny $codex $main $wt @($mainDeny)
+    if ($deny.Problem) {
+        $E.Summary = 'codex not started: the read deny cannot be built'
+        $E.Refused.Add($deny.Problem)
+        $E.Attempts = & $notCounted 'read deny'
+        $E.Next = 'fix vendors.codex.read_deny or the main-checkout files it names, then dispatch again'
+        Write-Final $E 0 $runDir
+    }
+    if ($sandboxMode -eq 'read-only') {
+        # --sandbox read-only reads outside the worktree (P4) and takes no deny profile: refuse rather than expose.
+        if (@($deny.Paths).Count) {
+            $E.Summary = 'codex not started: a read-only run cannot carry the read deny'
+            $E.Refused.Add("read-only sandbox reads outside the worktree (P4) and takes no deny profile; $(@($deny.Paths).Count) deny path(s) apply: $(Format-Items @($deny.Paths | Select-Object -First 6) ', ')")
+            $E.Attempts = & $notCounted 'read deny'
+            $E.NextVendor = if ((Get-EffectiveState $doc 'claude') -ne 'stop') { 'claude' } else { 'none' }
+            $E.Next = 'route the step to claude (routing.md Dispatch)'
+            Write-Final $E 0 $runDir
+        }
+        $deny = $null
+    }
+
+    # max_parallel: fail fast now; the definitive count runs under the dispatch lock just before the start.
+    $maxParallel = if ($codex.max_parallel) { [int]$codex.max_parallel } else { 0 }
+    $busy = {
+        param($Live)
+        $E.Summary = "vendor busy: $(@($Live).Count) codex run(s) live (max_parallel $maxParallel)"
+        $E.Limitations.Add("live runs: $(@($Live) -join ', ')")
+        $E.Attempts = & $notCounted 'vendor busy'
+        $E.Next = 'dispatch again when a live run ends (-Attach <runId>), or route to claude'
+    }
+    if ($maxParallel -gt 0) {
+        $live = Get-LiveRuns $main
+        if ($live.Count -ge $maxParallel) { & $busy $live; Write-Final $E 0 $runDir }
+    }
+
+    $tmpDir = Join-Path $wt '.tmp-codex'
+    New-Item -ItemType Directory -Force $tmpDir | Out-Null
+    $restore = $null
+    if ($testExe -and [IO.Path]::GetFileNameWithoutExtension($testExe) -ieq 'dotnet') {
+        $rargs = @('restore')
+        if ($b.TestArgv.Count -ge 3 -and $b.TestArgv[1] -in 'test', 'build' -and -not $b.TestArgv[2].StartsWith('-')) { $rargs += $b.TestArgv[2] }
+        $rr = Invoke-Proc -Exe $testExe -Argv $rargs -Cwd $wt -EnvMap (Get-ChildEnv $tmpDir) -TimeoutSec 600
+        $rlog = Join-Path $runDir 'restore.log'
+        [IO.File]::WriteAllText($rlog, $rr.Out + "`n# stderr`n" + $rr.Err, $script:Utf8)
+        $restore = @{ code = $rr.Code; log = $rlog }
+    }
+    $sandboxAvailable = $false
+    if ($testExe) {
+        $sh = Invoke-Proc -Exe $exe.Path -Argv @('sandbox', '--help') -Cwd $main -EnvMap $loginEnv -TimeoutSec 30
+        $sandboxAvailable = ($sh.Code -eq 0)
+    }
+    $before = Get-WtStatus $wt
+    $beforeIgnored = Get-IgnoredEntries $wt -Files -Pathspec @($cfg.always_refused)
+    if ($null -eq $beforeIgnored) { Stop-Internal "the ignored-file scan of $wt failed" $runDir }
+    $aclBefore = @{}
+    if ($deny) { foreach ($p in $deny.Paths) { $aclBefore[$p] = Test-DenyAce $p $deny.Principal } }
+
+    # argv: codex exec [resume <id>] ... -   (the prompt goes on stdin)
+    $schemaPath = [IO.Path]::GetFullPath((Join-Path $main '.claude/vendors/envelope.schema.json'))
+    if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) { Stop-Internal "no envelope schema at $schemaPath" $runDir }
+    $argv = [Collections.Generic.List[string]]::new()
+    $argv.Add('exec')
+    if ($b.Resume) { $argv.Add('resume'); $argv.Add($b.Resume) }
+    foreach ($a in @('--json', '--cd', $wt, '-m', $model, '-c', "model_reasoning_effort=$effort", '--output-schema', $schemaPath, '-o', (Join-Path $runDir 'result.json'))) { $argv.Add($a) }
+    foreach ($a in @($codex.exec_args)) { $argv.Add([string]$a) }
+    if ($deny) { foreach ($a in $deny.ExecArgs) { $argv.Add($a) } }
+    else { $argv.Add('--sandbox'); $argv.Add($sandboxMode) }
+    $mainLower = $main.ToLowerInvariant()
+    if ($mainLower.Contains("'")) { Stop-Internal "the main checkout path holds a quote, which the inline trust table cannot carry: $main" $runDir }
+    foreach ($a in @($codex.hook_trust.args)) { $argv.Add(([string]$a).Replace('<main-lower>', $mainLower)) }
+    $argv.Add('-')
+
+    $total = [double]$codex.total_timeout_min
+    if ($total -le 0) { $total = 60 }
+    $ctx = [ordered]@{
+        version = 1; runId = $runId; main = $main; wt = $wt; runDir = $runDir; base = $baseSha; role = $b.Role
+        folder = $b.Folder; attempt = $b.Attempt; budget = $b.Budget; step = $b.Step; chain = $chainName
+        scope = @($b.Scope); testArgv = $(if ($b.TestArgv) { @($b.TestArgv) } else { $null }); testExe = $testExe
+        model = $model; effort = $effort; sandbox = $sandboxMode; exe = $exe.Path; argv = @($argv); prompt = $prompt
+        tmpDir = $tmpDir; totalTimeoutSec = [Math]::Round($total * 60, 1); before = $before; beforeIgnored = @($beforeIgnored)
+        denyProfile = $(if ($deny) { $deny.Profile } else { $null }); denyPaths = @(if ($deny) { $deny.Paths })
+        denySandboxArgs = @(if ($deny) { $deny.SandboxArgs }); denyPrincipal = $(if ($deny) { $deny.Principal } else { $null })
+        aclBefore = $aclBefore; sandboxAvailable = $sandboxAvailable; restore = $restore; resume = $b.Resume
+        partialState = $b.PartialState; startedAt = (Format-Time ([DateTimeOffset]::Now))
+    }
+    Write-JsonFile (Join-Path $runDir 'context.json') $ctx
+    $runs = Join-Path $main '.workflow/runs'
+    New-Item -ItemType Directory -Force $runs | Out-Null
+    $dlock = Enter-FileLock (Join-Path $runs '.dispatch.lock') 20 120
+    try {
+        if ($maxParallel -gt 0) {
+            $live = Get-LiveRuns $main
+            if ($live.Count -ge $maxParallel) {
+                Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                & $busy $live
+                Remove-Item -LiteralPath $dlock -Force -ErrorAction SilentlyContinue
+                Write-Final $E 0 $runDir
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $runs $runId), $runDir + "`n", $script:Utf8)
+        Start-Runner $runDir
+    }
+    finally { Remove-Item -LiteralPath $dlock -Force -ErrorAction SilentlyContinue }
+    Complete-Run $runDir $runId $WaitSec
+}
+
+function Invoke-AttachMode([int]$WaitSec) {
+    if ($Attach -notmatch $script:RunIdPattern) { Stop-Usage "-Attach '$Attach' is not a run id (yyyyMMddTHHmmss-xxxxxx)" }
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -Attach from inside the main checkout or one of its worktrees' }
+    $ptr = Join-Path $main ".workflow/runs/$Attach"
+    if (-not (Test-Path -LiteralPath $ptr -PathType Leaf)) { Stop-Usage "no run $Attach in $main/.workflow/runs" }
+    $runDir = ([IO.File]::ReadAllText($ptr, $script:Utf8)).Trim()
+    $evRoot = (ConvertTo-NormPath (Join-Path $main '.workflow/evidence')) + '/'
+    if (-not (Test-Path -LiteralPath (Join-Path $runDir 'context.json') -PathType Leaf) -or -not ((ConvertTo-NormPath $runDir) + '/').StartsWith($evRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Usage "run $Attach points outside $evRoot or to a folder with no context.json"
+    }
+    Complete-Run $runDir $Attach $WaitSec
+}
+
+function Invoke-SetStatusMode {
+    $m = [regex]::Match($SetStatus, '^(?<v>[a-z]+)=(?<s>[a-z]+)$')
+    if (-not $m.Success) { Stop-Usage "-SetStatus '$SetStatus' is not <vendor>=<state>" }
+    $v = $m.Groups['v'].Value; $s = $m.Groups['s'].Value
+    $allowed = @{ claude = @('ok', 'saver', 'stop'); codex = @('ok', 'off') }
+    if (-not $allowed.Contains($v) -or $allowed[$v] -notcontains $s) {
+        Stop-Usage "-SetStatus ${v}=${s}: allowed are claude ok|saver|stop and codex ok|off"
+    }
+    $resetText = $null
+    if ($ResetAt) {
+        if ($v -eq 'codex' -and $s -eq 'off') { Stop-Usage '-SetStatus codex=off takes no -ResetAt: off lasts until codex=ok' }
+        $t = ConvertTo-Time $ResetAt
+        if (-not $t) { Stop-Usage "-ResetAt '$ResetAt' is not an ISO 8601 time" }
+        $resetText = Format-Time $t
+    }
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -SetStatus from inside the main checkout or one of its worktrees' }
+    try { $entry = Update-VendorStatus (Get-StatusPath $main) $v @{ state = $s; reset_at = $resetText; class = $null; source = 'manual' } -Manual }
+    catch { Stop-Internal $_.Exception.Message }
+    $line = "${v}: $($entry.state)"
+    if ($entry.reset_at) { $line += " until $($entry.reset_at)" }
+    [Console]::Out.WriteLine($line)
+    exit 0
+}
+
+function Invoke-StatusMode {
+    if ($Json) { Stop-Usage '-Status -Json is not built yet (T11, AC31)' }
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -Status from inside the main checkout or one of its worktrees' }
+    $cfg = Get-VendorsOrStop $main
+    $path = Get-StatusPath $main
+    $doc = Read-StatusDoc $path
+    if (-not $doc) { Stop-Internal "$path is not a vendor status document; -SetStatus rewrites it" }
+    $names = [Collections.Generic.List[string]]::new()
+    foreach ($n in @('claude', 'codex') + @($cfg.vendors.Keys | Sort-Object) + @($doc.vendors.Keys | Sort-Object)) { if (-not $names.Contains([string]$n)) { $names.Add([string]$n) } }
+    foreach ($n in $names) {
+        $st = Get-EffectiveState $doc $n
+        $e = Get-VendorEntry $doc $n
+        $line = "${n}: $st"
+        if ($st -eq 'unavailable' -and $e.class) { $line += " ($($e.class))" }
+        if ($st -ne 'ok' -and $st -ne 'off' -and $e -and $e.reset_at) { $line += " until $($e.reset_at)" }
+        [Console]::Out.WriteLine($line)
+    }
+    exit 0
+}
+
+function Invoke-RouteMode {
+    if ($Role -cnotmatch '^[a-z-]+$') { Stop-Usage "-Role '$Role' is not a role name" }
+    if ($Step -notin 'serial', 'lanes', 'fix', 'framework') { Stop-Usage "-Step '$Step' is not serial, lanes, fix or framework" }
+    if ($Size -notin 'S', 'M', 'L') { Stop-Usage "-Size '$Size' is not S, M or L" }
+    if ($Risk -notin 'yes', 'no') { Stop-Usage "-Risk '$Risk' is not yes or no" }
+    $main = Resolve-MainCheckout
+    if (-not $main) { Stop-Usage 'run -Route from inside the main checkout or one of its worktrees' }
+    $cfg = Get-VendorsOrStop $main
+    $doc = Read-StatusDoc (Get-StatusPath $main)
+    if (-not $doc) { Stop-Internal 'vendor-status.json is not a vendor status document; -SetStatus rewrites it' }
+    [Console]::Out.WriteLine((Get-RouteLine $cfg $main $Role $Step.ToLowerInvariant() $Size.ToUpperInvariant() $Risk.ToLowerInvariant() $doc))
+    exit 0
+}
+
+# =================================================================================================================
+# Entry
+# =================================================================================================================
+
+if ($Rest -and @($Rest).Count) { Stop-Usage "unknown argument(s): $(@($Rest) -join ' ')" }
+$modes = @()
+if ($PSBoundParameters.ContainsKey('BriefFile')) { $modes += 'BriefFile' }
+if ($PSBoundParameters.ContainsKey('Attach')) { $modes += 'Attach' }
+if ($PSBoundParameters.ContainsKey('SetStatus')) { $modes += 'SetStatus' }
+if ($Status) { $modes += 'Status' }
+if ($Route) { $modes += 'Route' }
+if ($PSBoundParameters.ContainsKey('RunWorker')) { $modes += 'RunWorker' }
+if ($modes.Count -ne 1) { Stop-Usage "pick exactly one of -BriefFile, -Attach, -SetStatus, -Status, -Route (got $($modes.Count))" }
+$mode = $modes[0]
+$allowedParams = @{
+    BriefFile = 'BriefFile', 'MaxWaitSec'
+    Attach    = 'Attach', 'MaxWaitSec'
+    SetStatus = 'SetStatus', 'ResetAt'
+    Status    = 'Status', 'Json'
+    Route     = 'Route', 'Role', 'Step', 'Size', 'Risk'
+    RunWorker = @('RunWorker')
+}
+foreach ($k in $PSBoundParameters.Keys) {
+    if ($k -eq 'Rest') { continue }
+    if ($allowedParams[$mode] -notcontains $k) { Stop-Usage "-$k does not go with -$mode" }
+}
+$wait = 540
+if ($PSBoundParameters.ContainsKey('MaxWaitSec')) {
+    if ($MaxWaitSec -notmatch '^\d{1,5}$' -or [int]$MaxWaitSec -gt 86400) { Stop-Usage "-MaxWaitSec '$MaxWaitSec' is not 0..86400 seconds" }
+    $wait = [int]$MaxWaitSec
+}
+
+if ($mode -eq 'RunWorker') {
+    if (-not (Test-Path -LiteralPath (Join-Path $RunWorker 'context.json') -PathType Leaf)) { exit 64 }
+    try { Invoke-Runner ([IO.Path]::GetFullPath($RunWorker)) } catch { }
+    exit 0
+}
+if ($script:CommonError) { Stop-Internal "common.ps1: $($script:CommonError)" }
+
+try {
+    switch ($mode) {
+        'BriefFile' { Invoke-BriefMode $wait }
+        'Attach' { Invoke-AttachMode $wait }
+        'SetStatus' { Invoke-SetStatusMode }
+        'Status' { Invoke-StatusMode }
+        'Route' { Invoke-RouteMode }
+    }
+}
+catch {
+    Stop-Internal "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+}
