@@ -16,6 +16,8 @@ user-invocable: false
 - **Retries:** each retry changes the cause, not the wording.
 - **Cheap fixes:** apply every cheap, sure fix now.
 - **Scope:** stay in scope. Something outside it → `Out of scope`, never fix it.
+- **Questions:** never ask mid-task: a missing input is `Blocked`, a choice is `Needs-decision`.
+- **Worktree brief:** a `Worktree:` line → every path you read, write or run in is under it, absolute; never the main checkout.
 - **Side effects:** leave none:
   - **Play Mode:** stopped.
   - **Scenes:** no unsaved scene changes.
