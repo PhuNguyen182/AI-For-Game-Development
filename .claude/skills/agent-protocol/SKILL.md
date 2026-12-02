@@ -55,4 +55,6 @@ Next: <agent or step you recommend> | none
 - **`Repro:` limit:** reproducing a bug, or a regression test that must fail first, never uses the `Repro:` line.
 - **Proven impossible:** within the brief (a budget, platform, engine or spec limit no retry can change) → `Failed` plus `Infeasible: <the limit and the evidence>`; stop spending attempts.
 - **Design flaw:** a design flaw (the spec itself is wrong) → `Needs-decision`, `Next: main-gd`.
+- **JSON form:** an external worker returns these fields as JSON per `.claude/vendors/envelope.schema.json`.
+  - **Rendered:** `dispatch-external.ps1` renders this text and appends `Vendor:`, `Model:`, `Session:`, `Events:`, `Envelope-file:`, `Next-vendor:`, `Refused:`.
 - **Implementation Note:** the `Changed` … `Fixes` fields are the Implementation Note a reviewer reads; never argue the design in it.

@@ -20,7 +20,7 @@ Shared with every vendor: `shared.md` (language, truth, security, commit format)
 - Search: XERJ when session start says up (skill `code-search`) → Grep. Never `xerj feedback`, `share` or `init`.
 - One Unity Editor and one physical device, project-wide: never two agents on either at once. Writing into the main checkout's `Assets/`, `Packages/` or `ProjectSettings/` holds the Editor: before a direct write, read `.workflow/editor.lock` — another session's hold under 3 h old → ask the main GD.
 - Commits: format and the unasked rule in `shared.md`. Exception: the local commits `/feature` prescribes (step 4 on its `feature/<slug>` branch, the CP4 closure commit with `.workflow/bugs.jsonl`), made by the main session per `git-commit` on the feature's paths only. When the main GD orders a commit or push, run it at once, no confirmation; only the secret hooks may block it.
-- After any change under `.claude/`, run `/verify-layer`.
+- After any change under `.claude/`, run `pwsh -NoProfile -File .claude/tools/vendor-sync.ps1`, then `/verify-layer`.
 
 ## Memory — Zero-Mem, skill `mem`
 - Nothing is preloaded: `mem q` before work in an unfamiliar area; a hit is a lead — read its source. Never use an LLM to organise, summarise or rewrite memory.
