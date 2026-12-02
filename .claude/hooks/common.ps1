@@ -136,16 +136,160 @@ function Find-PushRadius3([string]$Globals, [string]$Rest) {
 }
 
 # Bytes, decoded as UTF-8: [Console]::In takes the console code page, which turns a non-ASCII path into one that does not exist.
-function Read-HookInput {
-    $buffer = New-Object IO.MemoryStream
-    $stdin = [Console]::OpenStandardInput()
-    try { $stdin.CopyTo($buffer) } finally { $stdin.Dispose() }
-    $bytes = $buffer.ToArray()
+# The parsed input goes through ConvertFrom-VendorHookInput: Claude input comes back as it came, Codex input in the Claude
+# shape, and an unknown non-Claude shape as $null, so the caller blocks. -Vendor names the sender instead of Get-HookVendor.
+# -NoEofWait: Codex keeps a hook's stdin open after the JSON (probe P2), so the read stops at the first complete JSON object,
+# or after $TimeoutMs.
+function Read-HookInput([switch]$NoEofWait, [string]$Vendor = '', [int]$TimeoutMs = 5000) {
+    if ($NoEofWait) { [byte[]]$bytes = Read-HookStdinBytes $TimeoutMs }
+    else {
+        $buffer = New-Object IO.MemoryStream
+        $stdin = [Console]::OpenStandardInput()
+        try { $stdin.CopyTo($buffer) } finally { $stdin.Dispose() }
+        $bytes = $buffer.ToArray()
+    }
     try { $raw = (New-Object Text.UTF8Encoding $false, $true).GetString($bytes) }
     catch { $raw = [Console]::InputEncoding.GetString($bytes) }
     $raw = $raw.TrimStart([char]0xFEFF)
     if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-    try { return $raw | ConvertFrom-Json } catch { return $null }
+    try { $parsed = $raw | ConvertFrom-Json } catch { return $null }
+    try { return ConvertFrom-VendorHookInput $parsed $Vendor } catch { return $null }
+}
+
+# Standard input up to the first complete JSON object, end of input, or $TimeoutMs, whichever comes first. Never waits for
+# end of input once the object is whole: a Codex hook that did stalled its tool call about 70 s (probe P2).
+function Read-HookStdinBytes([int]$TimeoutMs) {
+    $ms = New-Object IO.MemoryStream
+    $buf = New-Object byte[] 65536
+    $strict = New-Object Text.UTF8Encoding $false, $true
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $stdin = [Console]::OpenStandardInput()
+        while ($true) {
+            $left = $TimeoutMs - [int]$clock.ElapsedMilliseconds
+            if ($left -le 0) { break }
+            $task = $stdin.ReadAsync($buf, 0, $buf.Length)
+            if (-not $task.Wait($left)) { break }
+            $n = $task.Result
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+            # A chunk may end inside a multi-byte character: strict decoding throws, and the next chunk completes it.
+            try { $text = $strict.GetString($ms.ToArray()).Trim([char]0xFEFF, ' ', "`t", "`r", "`n") } catch { continue }
+            if (-not $text.EndsWith('}')) { continue }
+            try { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop; break } catch {}
+        }
+    } catch {}
+    return , $ms.ToArray()
+}
+
+# True for an object parsed from JSON (not a string, number, array or $null).
+function Test-HookObject($Value) { return $null -ne $Value -and $Value.GetType().FullName -eq 'System.Management.Automation.PSCustomObject' }
+
+# 'claude' or 'codex': $env:FRAMEWORK_HOOK_VENDOR first (lowercased as given), else the input's shape. Codex input carries
+# turn_id (probe P2), names its patch tool apply_patch, and in older builds sent an argv array or a workdir.
+function Get-HookVendor($HookInput) {
+    $v = [string]$env:FRAMEWORK_HOOK_VENDOR
+    if ($v.Trim()) { return $v.Trim().ToLowerInvariant() }
+    if (-not (Test-HookObject $HookInput)) { return 'claude' }
+    if ($HookInput.PSObject.Properties['turn_id'] -or [string]$HookInput.tool_name -ceq 'apply_patch') { return 'codex' }
+    $t = $HookInput.tool_input
+    if ((Test-HookObject $t) -and ($t.command -is [array] -or $t.PSObject.Properties['workdir'])) { return 'codex' }
+    return 'claude'
+}
+
+# Every file an apply_patch body adds or updates, as { Path; Added; Kind; From }: Path is the `*** Move to:` target when the
+# update moves the file, Added the text of its `+` lines (every body line of an added file). A deleted file adds nothing.
+function ConvertFrom-ApplyPatch([string]$Patch) {
+    $files = New-Object Collections.ArrayList
+    $cur = $null
+    foreach ($line in ($Patch -split '\r?\n')) {
+        if ($line -match '^\*\*\* (Add|Update) File:\s*(.*?)\s*$') {
+            $cur = [pscustomobject]@{ Path = $Matches[2]; Added = (New-Object Collections.ArrayList); Kind = $Matches[1]; From = $Matches[2] }
+            [void]$files.Add($cur)
+            continue
+        }
+        if ($line -match '^\*\*\* Move to:\s*(.*?)\s*$') { if ($cur) { $cur.Path = $Matches[1] }; continue }
+        if ($line -match '^\*\*\* (?:Delete File:|End Patch)') { $cur = $null; continue }
+        if ($line -match '^\*\*\* (?:Begin Patch|End of File)') { continue }
+        if (-not $cur) {
+            # A + line outside any file section is still text the patch may write: it is scanned under no file.
+            if (-not $line.StartsWith('+')) { continue }
+            $cur = [pscustomobject]@{ Path = ''; Added = (New-Object Collections.ArrayList); Kind = 'Add'; From = '' }
+            [void]$files.Add($cur)
+        }
+        if ($line.StartsWith('+')) { [void]$cur.Added.Add($line.Substring(1)) }
+        elseif ($cur.Kind -eq 'Add' -and $line) { [void]$cur.Added.Add($line) }
+    }
+    foreach ($f in $files) { [pscustomobject]@{ Path = $f.Path; Added = ($f.Added -join "`n"); Kind = $f.Kind; From = $f.From } }
+}
+
+# The hook input in the Claude shape. Claude input is returned unchanged (the same object). Codex input: apply_patch becomes
+# Write (an added file: file_path, content) or Edit (an updated one: file_path, new_string); a patch over several files becomes
+# one Write of every added line outside the secret-scan exempt files, named "apply_patch: <paths>". Bash and the other shell
+# tools become Bash with tool_input.command a string (an argv array [bash|sh,-lc|-c,s] or [pwsh|powershell,...,-Command,s] is
+# unwrapped, any other array joined), and cwd = workdir ?? cwd. turn_id is dropped, so the result reads as Claude input again.
+# Anything else from a non-Claude sender returns $null.
+function ConvertFrom-VendorHookInput($HookInput, [string]$Vendor = '') {
+    if (-not $Vendor) { $Vendor = Get-HookVendor $HookInput }
+    if ($Vendor -eq 'claude') { return $HookInput }
+    if ($Vendor -ne 'codex' -or -not (Test-HookObject $HookInput)) { return $null }
+    $ti = $HookInput.tool_input
+    if (-not (Test-HookObject $ti)) { return $null }
+    $cwd = [string](First $ti.workdir $HookInput.cwd '')
+    $name = [string]$HookInput.tool_name
+    if ($name -ceq 'apply_patch') {
+        $patch = [string](First $ti.command $ti.patch $ti.input '')
+        if ($patch -notmatch '(?m)^\s*\*\*\* Begin Patch') { return $null }
+        $files = @(ConvertFrom-ApplyPatch $patch)
+        foreach ($f in $files) {
+            if (-not $f.Path -or [IO.Path]::IsPathRooted($f.Path) -or -not $cwd -or -not [IO.Path]::IsPathRooted($cwd)) { continue }
+            try { $f.Path = [IO.Path]::GetFullPath([IO.Path]::Combine($cwd, $f.Path)) } catch {}
+        }
+        if ($files.Count -eq 1 -and $files[0].Path) {
+            $tool = if ($files[0].Kind -eq 'Add') { 'Write' } else { 'Edit' }
+            $input2 = if ($tool -eq 'Write') { [ordered]@{ file_path = $files[0].Path; content = $files[0].Added } }
+            else { [ordered]@{ file_path = $files[0].Path; old_string = ''; new_string = $files[0].Added } }
+        } else {
+            $root = [string](First $env:CLAUDE_PROJECT_DIR $cwd (Get-Location).Path)
+            $kept = @($files | Where-Object { -not $_.Path -or -not (Test-SecretScanExempt $_.Path $root) })
+            $tool = 'Write'
+            $input2 = [ordered]@{ file_path = 'apply_patch: ' + ((@($files | ForEach-Object { First $_.Path '(no file)' })) -join ', '); content = (@($kept | ForEach-Object { $_.Added }) -join "`n") }
+        }
+    } elseif ('Bash', 'shell', 'local_shell', 'exec_command' -ccontains $name) {
+        $cmd = $ti.command
+        if ($null -eq $cmd) { $cmd = $ti.cmd }
+        $tool = 'Bash'
+        if ($cmd -is [array]) {
+            $argv = @($cmd | ForEach-Object { [string]$_ })
+            $exe = if ($argv.Count) { [IO.Path]::GetFileNameWithoutExtension($argv[0]).ToLowerInvariant() } else { '' }
+            if ($argv.Count -eq 3 -and 'bash', 'sh', 'zsh', 'dash' -contains $exe -and '-lc', '-c' -contains $argv[1]) { $cmd = $argv[2] }
+            elseif ($argv.Count -ge 3 -and 'pwsh', 'powershell' -contains $exe -and '-command', '-c' -contains $argv[$argv.Count - 2].ToLowerInvariant()) {
+                $cmd = $argv[$argv.Count - 1]; $tool = 'PowerShell'
+            }
+            else { $cmd = (@($argv | ForEach-Object { ConvertTo-NativeArg $_ })) -join ' ' }
+        }
+        if ($cmd -isnot [string]) { return $null }
+        $input2 = [ordered]@{ command = $cmd }
+    } else { return $null }
+    $o = [ordered]@{}
+    foreach ($p in $HookInput.PSObject.Properties) { if ('turn_id', 'tool_name', 'tool_input', 'cwd' -notcontains $p.Name) { $o[$p.Name] = $p.Value } }
+    if ($cwd) { $o['cwd'] = $cwd }
+    $o['tool_name'] = $tool
+    $o['tool_input'] = [pscustomobject]$input2
+    return [pscustomobject]$o
+}
+
+# Blocks the tool call the way $Vendor reads a verdict. claude: the message on stderr, exit 2 (Block). codex: exit 2 does not
+# block (probe P2), so a PreToolUse permissionDecision deny goes on stdout as one ASCII JSON line, exit 0. Claude Code reads
+# that JSON too, so any other vendor gets it.
+function Write-HookVerdict([string]$Vendor, [string]$Message) {
+    if (-not $Message -or -not $Message.Trim()) { $Message = 'Blocked by a framework hook.' }
+    if ($Vendor -ieq 'claude') { Block $Message }
+    $json = ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'deny'; permissionDecisionReason = $Message } })
+    $json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+    exit 0
 }
 
 # Returns one "<kind>: <redacted sample>" line per pattern that matches. Never echoes the full value.
