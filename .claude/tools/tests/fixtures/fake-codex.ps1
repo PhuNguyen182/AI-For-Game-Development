@@ -19,7 +19,11 @@ Environment:
   FAKE_CODEX_MODE      ok (default) | invalid-json | limit | unauth | network | server | model | silent-fail |
                        startfail (the 2026-12-02 unelevated-sandbox stderr, no events, empty -o, exit 1) |
                        startfail-other (an unclassified thread/start error, same shape)
-  FAKE_CODEX_SANDBOX   leak (sandbox ignores the deny) | nomxc (sandbox fails when asked for windows.sandbox="mxc")
+  FAKE_CODEX_SANDBOX   leak (sandbox ignores the deny) | nomxc (sandbox fails when asked for windows.sandbox="mxc") |
+                       testhost (a command other than the canary read cannot start inside the sandbox: the VSTest
+                       loopback socket error, exit 1, the exe never runs)
+  dotnet test|vstest|restore|build ...   the same shim copied as dotnet.exe: records argv as <nnn>-dotnet, prints a
+                       VSTest-like summary, exit FAKE_DOTNET_EXIT (default 0). No real dotnet runs.
   FAKE_CODEX_RESUME    notfound -> `exec resume` fails before any event (no rollout for the id), exit 1
 `exec resume` rejects --cd and --sandbox exactly like codex 0.172 (exit 2, "error: unexpected argument '--cd' found").
 Each record also gets <nnn>-<kind>.cwd: the working folder the call ran in.
@@ -79,6 +83,10 @@ if ($verb -eq 'sandbox') {
     if ($env:FAKE_CODEX_SANDBOX -eq 'nomxc' -and $argv -ccontains 'windows.sandbox="mxc"') {
         [Console]::Error.WriteLine('windows sandbox failed: the MXC sandbox is not available on this Windows build'); exit 1
     }
+    if ($env:FAKE_CODEX_SANDBOX -eq 'testhost' -and -not (@($rest) -match 'canary\.txt').Count) {
+        [Console]::Out.WriteLine('Testhost process for source(s) exited with error: An attempt was made to access a socket in a way forbidden by its access permissions.')
+        exit 1
+    }
     $profileName = Get-OptionValue '-P'
     if ($env:FAKE_CODEX_SANDBOX -ne 'leak' -and $profileName -and -not $profileName.StartsWith(':')) {
         $denied = @(foreach ($a in $argv) {
@@ -92,6 +100,16 @@ if ($verb -eq 'sandbox') {
     }
     Push-Location -LiteralPath $dir
     try { & $exe @rest; $code = $LASTEXITCODE } finally { Pop-Location }
+    exit $code
+}
+
+if ($verb -in 'test', 'vstest', 'restore', 'build') {
+    Save-Record 'dotnet' $null
+    $code = if ($env:FAKE_DOTNET_EXIT) { [int]$env:FAKE_DOTNET_EXIT } else { 0 }
+    if ($verb -in 'test', 'vstest') {
+        if ($code -eq 0) { [Console]::Out.WriteLine('Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1') }
+        else { [Console]::Out.WriteLine('Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1') }
+    }
     exit $code
 }
 

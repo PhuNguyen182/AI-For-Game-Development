@@ -27,6 +27,13 @@ if (-not (Test-Path -LiteralPath $dispShim)) { return }
 $dispHome = Join-Path $tmp 'disp-home'
 New-Item -ItemType Directory -Force $dispHome | Out-Null
 
+# A fake dotnet.exe (the same shim, same fake script) first on PATH for the C# re-run cases; never a real dotnet.
+$dispDotnetDir = Join-Path $tmp 'disp-dotnet'
+New-Item -ItemType Directory -Force $dispDotnetDir | Out-Null
+Copy-Item -LiteralPath $dispShim -Destination (Join-Path $dispDotnetDir 'dotnet.exe')
+[IO.File]::WriteAllLines((Join-Path $dispDotnetDir 'dotnet.exe.target'), @($shell, $dispFake))
+$dispDotnetPath = $dispDotnetDir + [IO.Path]::PathSeparator + $env:PATH
+
 function Write-DispFile([string]$Root, [string]$Rel, [string]$Text) {
     $full = Join-Path $Root $Rel
     $dir = Split-Path $full -Parent
@@ -149,6 +156,7 @@ function Get-DispRecords([string]$Dir, [string]$Kind) {
         })
 }
 function New-DispRec([string]$Name) { return (Join-Path $tmp "disp-rec-$Name") }
+function Format-DispList($Items) { if (@($Items).Count) { return (@($Items) -join '; ') }; return 'none' }
 # codex sandbox calls split into the D-022 canary pre-flight (reads canary.txt) and the rest (the test re-run).
 function Get-DispCanary([string]$Dir) { return @(Get-DispRecords $Dir 'sandbox' | Where-Object { ($_.Argv -join ' ') -match 'canary\.txt' }) }
 function Get-DispRerun([string]$Dir) { return @(Get-DispRecords $Dir 'sandbox' | Where-Object { ($_.Argv -join ' ') -notmatch 'canary\.txt' }) }
@@ -174,6 +182,20 @@ function Get-DispRunDir([string]$Text) {
     $ev = Get-DispField $Text 'Envelope-file'
     if (-not $ev -or $ev -eq 'none') { return $null }
     return (Split-Path $ev -Parent)
+}
+
+# AC34 for a pre-start failure: codex stored unavailable (<class>, reset_at = now + 60 min), Next-vendor claude, and a
+# following -Route skips codex. The status file is then removed, so later cases in $Fx start from codex ok.
+function Test-DispUnavailableStored($Fx, $R, [string]$Class, [string]$Name) {
+    $st = Read-DispStatus $Fx
+    $resetT = [DateTimeOffset]::MinValue
+    $resetMin = if ($st -and [DateTimeOffset]::TryParse([string]$st.vendors.codex.reset_at, [ref]$resetT)) { ($resetT - [DateTimeOffset]::Now).TotalMinutes } else { -1 }
+    Check "$Name stored codex unavailable ($Class)" "$($st.vendors.codex.state)/$($st.vendors.codex.class)" "unavailable/$Class"
+    Check "$Name stored reset_at = now + cooldown" ($resetMin -gt 55 -and $resetMin -le 61) $true
+    Check "$Name Next-vendor: claude (from the re-read status)" (Get-DispField $R.Text 'Next-vendor') 'claude'
+    $route = (Invoke-Disp $Fx.Main @('-Route', '-Role', 'csharp-engineer', '-Step', 'serial', '-Size', 'M', '-Risk', 'no') $null).Text.Trim()
+    Check "$Name a following -Route skips codex" ($route -match "^Route: claude - core-impl chain, codex unavailable: $Class until ") $true
+    Remove-Item -LiteralPath (Join-Path $Fx.Main '.workflow/vendor-status.json') -Force -ErrorAction SilentlyContinue
 }
 
 $realCfg = Get-Content -Raw -LiteralPath (Join-Path $layer 'vendors/vendors.json') | ConvertFrom-Json -AsHashtable
@@ -212,7 +234,8 @@ Check 'VS-DISP-RENDER run folder under evidence/s/attempt-1/csharp-engineer-code
 $runId = ((Split-Path $runDir -Leaf) -replace '^csharp-engineer-codex-', '')
 $ptr = Join-Path $std.Main ".workflow/runs/$runId"
 Check 'VS-DISP-RENDER .workflow/runs/<runId> points at the run folder' ((Test-Path -LiteralPath $ptr) -and ([IO.File]::ReadAllText($ptr).Trim() -eq $runDir)) $true
-Check 'VS-DISP-RENDER test re-run passed' ($r.Text -match 'dispatcher test re-run \(codex sandbox\): pass') $true
+Check 'VS-DISP-RENDER test re-run passed' ($r.Text -match 'dispatcher test re-run \(sandbox\): pass') $true
+Check 'VS-DISP-RENDER test.log says where: sandbox' ([IO.File]::ReadAllText((Join-Path $runDir 'test.log')) -match '(?m)^# where: sandbox\r?$') $true
 $sb = @(Get-DispRerun $rec)
 $sbOk = $sb.Count -eq 1 -and (Get-DispArgAfter $sb[0].Argv '-P') -eq 'fwworker' -and [IO.Path]::GetFullPath((Get-DispArgAfter $sb[0].Argv '-C')) -eq [IO.Path]::GetFullPath($wt.Path) -and
     ([string]$sb[0].Argv[[Array]::IndexOf([object[]]$sb[0].Argv, '--') + 1]) -match '(?i)^[a-z]:\\.*cmd\.exe$'
@@ -248,7 +271,8 @@ $r = Invoke-DispRun $std $wt @{ 'Test-command' = '["cmd","/c","exit 3"]' } $null
     FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int Y; }`n" }))
 }
 Check 'VS-DISP-TESTFAIL Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
-Check 'VS-DISP-TESTFAIL names exit 3' ($r.Text -match 'test re-run \(codex sandbox\): fail - exit 3') $true
+Check 'VS-DISP-TESTFAIL names exit 3' ($r.Text -match 'test re-run \(sandbox\): fail - exit 3') $true
+Check 'VS-DISP-TESTFAIL a test that ran and failed is not re-run on the host' ($r.Text.Contains('test re-run place: host')) $false
 $log = [regex]::Match($r.Text, 'fail - exit 3, log (\S+?test\.log)').Groups[1].Value
 Check 'VS-DISP-TESTFAIL names an existing test.log' ([bool]$log -and (Test-Path -LiteralPath $log)) $true
 
@@ -259,6 +283,77 @@ $r = Invoke-DispRun $std $wt $null $null @{
 }
 Check 'VS-DISP-SCOPE Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
 Check 'VS-DISP-SCOPE names the path outside Files-in-scope' ($r.Text -match 'Files-in-scope: fail - outside: docs/x\.md') $true
+
+# Files-in-scope entries split on , and ; only: a path with a space is one entry.
+$wt = New-DispWt $std 'scope-space'
+$r = Invoke-DispRun $std $wt @{ 'Files-in-scope' = '`Assets/My Game/Core.cs`; docs/' } $null @{
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = 'Assets/My Game/Core.cs'; what = 'x' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'Assets/My Game/Core.cs'; text = "class C { }`n" }))
+}
+Check 'VS-DISP-SCOPE-SPACE a path with a space stays one entry: Done' "$(Get-DispField $r.Text 'Status')|$($r.Text -match 'dispatcher Files-in-scope: pass')" 'Done|True'
+
+# ---- VS-DISP-RERUN-* (AC13, AC25, Security row 12): where the Test-command re-run runs, and a sandbox-only Partial --
+# dotnet test goes to the host: its VSTest testhost needs loopback, which the network-off sandbox blocks.
+$wt = New-DispWt $std 'rerun-dotnet'
+$rec = New-DispRec 'rerun-dotnet'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ FAKE_CODEX_RECORD = $rec; PATH = $dispDotnetPath }
+$runDir = Get-DispRunDir $r.Text
+$tlog = if ($runDir) { Join-Path $runDir 'test.log' } else { '' }
+Check 'VS-DISP-RERUN-HOST dotnet test: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RERUN-HOST Verified: dispatcher test re-run (host): pass' ($r.Text -match 'dispatcher test re-run \(host\): pass - exit 0') $true
+Check 'VS-DISP-RERUN-HOST the place is named (testhost loopback)' ($r.Text -match 'test re-run place: host - the VSTest testhost needs loopback') $true
+Check 'VS-DISP-RERUN-HOST no sandboxed re-run' (@(Get-DispRerun $rec).Count) 0
+Check 'VS-DISP-RERUN-HOST the fake dotnet ran restore, then test' (@(Get-DispRecords $rec 'dotnet' | ForEach-Object { [string]$_.Argv[0] }) -join ',') 'restore,test'
+Check 'VS-DISP-RERUN-HOST test.log says where: host' ([bool]$tlog -and (Test-Path -LiteralPath $tlog) -and ([IO.File]::ReadAllText($tlog) -match '(?m)^# where: host\r?$')) $true
+
+# A Done whose sandboxed re-run cannot start the runner: re-run once on the host; that run is the verdict.
+$wt = New-DispWt $std 'rerun-fallback'
+$rec = New-DispRec 'rerun-fallback'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["cmd","/c","exit 0"]' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_SANDBOX = 'testhost' }
+$runDir = Get-DispRunDir $r.Text
+Check 'VS-DISP-RERUN-FALLBACK Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RERUN-FALLBACK the sandbox was tried once' (@(Get-DispRerun $rec).Count) 1
+Check 'VS-DISP-RERUN-FALLBACK names the sandbox start failure' ($r.Text -match 'test re-run place: host - the sandbox run could not start the runner \(exit 1, log [^)]*test-sandbox\.log\)') $true
+Check 'VS-DISP-RERUN-FALLBACK Verified: (host): pass' ($r.Text -match 'dispatcher test re-run \(host\): pass - exit 0') $true
+Check 'VS-DISP-RERUN-FALLBACK test.log where: host, test-sandbox.log where: sandbox' "$([IO.File]::ReadAllText((Join-Path $runDir 'test.log')) -match '(?m)^# where: host\r?$')|$([IO.File]::ReadAllText((Join-Path $runDir 'test-sandbox.log')) -match '(?m)^# where: sandbox\r?$')" 'True|True'
+
+# A Partial whose only open item is the sandbox-blocked Test-command: re-run on the host, pass -> Done.
+$sbNote = 'Test-command blocked by the sandbox: the VSTest testhost could not connect (loopback socket denied)'
+$partialEnv = {
+    param([hashtable]$Set)
+    $h = @{ status = 'Partial'; changed = @(@{ path = 'src/Core.cs'; what = 'adds Z' }); not_verified = @($sbNote) }
+    foreach ($k in $Set.Keys) { $h[$k] = $Set[$k] }
+    New-DispEnvelope $h
+}
+$coreFile = { & $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int Z; }`n" }) }
+$wt = New-DispWt $std 'rerun-partial'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ PATH = $dispDotnetPath; FAKE_CODEX_ENVELOPE = (& $partialEnv @{}); FAKE_CODEX_FILES = (& $coreFile) }
+Check 'VS-DISP-RERUN-PARTIAL sandbox-only Partial + host pass -> Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RERUN-PARTIAL Verified: dispatcher test re-run (host): pass' ($r.Text -match 'dispatcher test re-run \(host\): pass - exit 0') $true
+Check 'VS-DISP-RERUN-PARTIAL names the Partial -> Done verdict' ($r.Text -match 'dispatcher worker Partial -> Done') $true
+Check 'VS-DISP-RERUN-PARTIAL the worker''s note stays under Not verified' ($r.Text.Contains($sbNote)) $true
+# The older worker shape (L-020): a verified fail plus a note, both naming a runner that could not launch.
+$wt = New-DispWt $std 'rerun-partial-legacy'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ PATH = $dispDotnetPath; FAKE_CODEX_FILES = (& $coreFile)
+    FAKE_CODEX_ENVELOPE = (& $partialEnv @{ not_verified = @('The suite did not start: Windows denied access to the dotnet launcher.'); verified = @(@{ check = 'Suite'; result = 'fail - `dotnet test` could not launch inside the sandbox' }) })
+}
+Check 'VS-DISP-RERUN-PARTIAL legacy shape (verified fail = launch failure) -> Done' (Get-DispField $r.Text 'Status') 'Done'
+# A real failure on the host keeps it Partial.
+$wt = New-DispWt $std 'rerun-partial-fail'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ PATH = $dispDotnetPath; FAKE_DOTNET_EXIT = '1'; FAKE_CODEX_ENVELOPE = (& $partialEnv @{}); FAKE_CODEX_FILES = (& $coreFile) }
+Check 'VS-DISP-RERUN-PARTIAL host test fails -> Partial, exit named' "$(Get-DispField $r.Text 'Status')|$($r.Text -match 'dispatcher test re-run \(host\): fail - exit 1')" 'Partial|True'
+$wt = New-DispWt $std 'rerun-done-fail'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ PATH = $dispDotnetPath; FAKE_DOTNET_EXIT = '1'; FAKE_CODEX_FILES = (& $coreFile)
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ changed = @(@{ path = 'src/Core.cs'; what = 'adds Z' }) })
+}
+Check 'VS-DISP-RERUN-HOST Done + host test fails -> Partial' "$(Get-DispField $r.Text 'Status')|$($r.Text -match 'dispatcher test re-run \(host\): fail - exit 1')" 'Partial|True'
+# Another open item (a checklist fail) keeps the Partial and skips the re-run.
+$wt = New-DispWt $std 'rerun-partial-other'
+$rec = New-DispRec 'rerun-partial-other'
+$r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ FAKE_CODEX_RECORD = $rec; PATH = $dispDotnetPath; FAKE_CODEX_FILES = (& $coreFile)
+    FAKE_CODEX_ENVELOPE = (& $partialEnv @{ verified = @(@{ check = 'Core boundary'; result = 'fail - Core references UnityEngine' }) })
+}
+Check 'VS-DISP-RERUN-PARTIAL another open item -> Partial, no re-run' "$(Get-DispField $r.Text 'Status')|$($r.Text -match 'dispatcher test re-run skipped: worker status Partial')|$(@(Get-DispRecords $rec 'dotnet' | Where-Object { [string]$_.Argv[0] -eq 'test' }).Count)" 'Partial|True|0'
 
 # ---- VS-DISP-PROTECTED-{workflow,claude,inscope,generated} (AC14) ----------------------------------------------
 $prot = @(
@@ -365,8 +460,9 @@ foreach ($c in @(
     Check "VS-DISP-CANARY-$($c.Name) Refused names the canary result" ($r.Text -match ('(?m)^Refused: read-deny canary: ' + [regex]::Escape($c.Why))) $true
     Check "VS-DISP-CANARY-$($c.Name) Needs main GD" (Get-DispField $r.Text 'Needs main GD') $c.Needs
     Check "VS-DISP-CANARY-$($c.Name) codex exec never started" (@(Get-DispRecords $rec 'exec').Count) 0
-    Check "VS-DISP-CANARY-$($c.Name) no attempt, no status change" (((Get-DispField $r.Text 'Attempts') -match '^0/4 - not counted') -and $null -eq (Read-DispStatus $std)) $true
+    Check "VS-DISP-CANARY-$($c.Name) no attempt counted" ((Get-DispField $r.Text 'Attempts') -match '^0/4 - not counted') $true
     Check "VS-DISP-CANARY-$($c.Name) canary folder removed" (@(Get-ChildItem -LiteralPath (Get-DispRunDir $r.Text) -Directory -Filter 'canary-*').Count) 0
+    Test-DispUnavailableStored $std $r 'sandbox' "VS-DISP-CANARY-$($c.Name)"
 }
 
 # ---- VS-DISP-STARTFAIL: codex fails before any event (no envelope) ----------------------------------------------
@@ -503,8 +599,11 @@ $rec = New-DispRec 'login'
 $r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_LOGIN = 'out' }
 Check 'VS-DISP-LOGIN Status: Blocked' (Get-DispField $r.Text 'Status') 'Blocked'
 Check 'VS-DISP-LOGIN Needs main GD: run codex login' (Get-DispField $r.Text 'Needs main GD') 'run codex login'
+Check 'VS-DISP-LOGIN Summary: vendor unavailable: auth' (Get-DispField $r.Text 'Summary') 'vendor unavailable: auth'
 Check 'VS-DISP-LOGIN codex exec never started' (@(Get-DispRecords $rec 'exec').Count) 0
 Check 'VS-DISP-LOGIN login status was asked' (@(Get-DispRecords $rec 'login').Count) 1
+Check 'VS-DISP-LOGIN no attempt counted' ((Get-DispField $r.Text 'Attempts') -match '^0/4 - not counted \(vendor unavailable: auth\)') $true
+Test-DispUnavailableStored $std $r 'auth' 'VS-DISP-LOGIN'
 
 # ---- VS-DISP-REFUSE-* (AC17) -----------------------------------------------------------------------------------
 $other = New-Repo (Join-Path $tmp 'disp-other')
@@ -679,6 +778,23 @@ $r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 Check 'VS-DISP-RESET after reset_at the dispatch runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
 Check 'VS-DISP-RESET codex started' (@(Get-DispRecords $rec 'exec').Count) 2
 
+# ---- VS-STATUS-KEEP (AC15): the later reset_at wins across states. A run that ends unavailable (now + 60 min) while
+# another run set codex exhausted until later keeps that exhausted entry; an earlier one is replaced.
+foreach ($c in @(@{ Name = 'later'; Hours = 3; Keep = $true }, @{ Name = 'earlier'; Hours = 0.1; Keep = $false })) {
+    Remove-Item -LiteralPath (Join-Path $lim.Main '.workflow/vendor-status.json') -Force -ErrorAction SilentlyContinue
+    $wt = New-DispWt $lim "keep-$($c.Name)"
+    $r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_MODE = 'unauth'; FAKE_CODEX_SLEEP = '8' } '0'
+    $rid = [regex]::Match($r.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
+    Check "VS-STATUS-KEEP-$($c.Name) the run is live (exit 3)" $r.Code 3
+    $other = ([DateTimeOffset]::Now.AddHours($c.Hours)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+    Write-DispFile $lim.Main '.workflow/vendor-status.json' (@{ version = 1; vendors = @{ codex = @{ state = 'exhausted'; reset_at = $other; class = 'limit'; source = 'run:other' } } } | ConvertTo-Json -Depth 4)
+    $ra = Invoke-Disp $lim.Main @('-Attach', $rid, '-MaxWaitSec', '90') $null
+    $st = Read-DispStatus $lim
+    Check "VS-STATUS-KEEP-$($c.Name) the run itself reports vendor unavailable: auth" (Get-DispField $ra.Text 'Summary') 'vendor unavailable: auth'
+    if ($c.Keep) { Check 'VS-STATUS-KEEP-later the later exhausted entry stays (state, class, reset_at)' "$($st.vendors.codex.state)/$($st.vendors.codex.class)/$($st.vendors.codex.reset_at)" "exhausted/limit/$other" }
+    else { Check 'VS-STATUS-KEEP-earlier the earlier exhausted entry is replaced' "$($st.vendors.codex.state)/$($st.vendors.codex.class)/$($st.vendors.codex.reset_at -ne $other)" 'unavailable/auth/True' }
+}
+
 # ---- VS-DISP-UNAVAILABLE-{auth,network,server,start} (AC34) ----------------------------------------------------
 $unav = New-DispMain 'unav' $null
 foreach ($c in @(@{ Mode = 'unauth'; Class = 'auth'; Needs = 'run codex login' }, @{ Mode = 'network'; Class = 'network'; Needs = 'none' }, @{ Mode = 'server'; Class = 'server'; Needs = 'none' })) {
@@ -740,25 +856,47 @@ Check 'VS-STATUS-OFF codex never started' (@(Get-DispRecords $rec 'exec').Count 
 $r = Invoke-DispRun $sm $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 Check 'VS-STATUS-OFF codex=ok -> the dispatch runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
 
-# RACE: six concurrent writers; the latest reset_at wins and the file stays valid JSON.
-$baseT = [DateTimeOffset]::Now.AddDays(1)
+# RACE: six concurrent writers, five rounds; each round the latest reset_at wins and the file stays valid JSON.
 $fmt = { param($t) $t.ToString("yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture) }
-$procs = foreach ($h in 3, 6, 1, 5, 2, 4) {
-    $psi = [Diagnostics.ProcessStartInfo]::new($shell)
-    foreach ($x in @('-NoProfile', '-NonInteractive', '-File', $dispTool, '-SetStatus', 'claude=saver', '-ResetAt', (& $fmt $baseT.AddHours($h)))) { $psi.ArgumentList.Add($x) }
-    $psi.WorkingDirectory = $sm.Main
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    [Diagnostics.Process]::Start($psi)
+$smLock = Join-Path $sm.Main '.workflow/vendor-status.json.lock'
+$raceBad = [Collections.Generic.List[string]]::new()
+foreach ($round in 1..5) {
+    [void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null)
+    $baseT = [DateTimeOffset]::Now.AddDays($round)
+    $procs = foreach ($h in 3, 6, 1, 5, 2, 4) {
+        $psi = [Diagnostics.ProcessStartInfo]::new($shell)
+        foreach ($x in @('-NoProfile', '-NonInteractive', '-File', $dispTool, '-SetStatus', 'claude=saver', '-ResetAt', (& $fmt $baseT.AddHours($h)))) { $psi.ArgumentList.Add($x) }
+        $psi.WorkingDirectory = $sm.Main
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        [Diagnostics.Process]::Start($psi)
+    }
+    $codes = @(foreach ($p in $procs) { [void]$p.StandardOutput.ReadToEnd(); [void]$p.StandardError.ReadToEnd(); $p.WaitForExit(); $p.ExitCode })
+    $st = $null
+    try { $st = Read-DispStatus $sm } catch { }
+    if (@($codes | Where-Object { $_ -ne 0 }).Count) { $raceBad.Add("round ${round}: exit codes $($codes -join ',')") }
+    if ($null -eq $st) { $raceBad.Add("round ${round}: invalid JSON") }
+    elseif ([string]$st.vendors.claude.reset_at -ne (& $fmt $baseT.AddHours(6))) { $raceBad.Add("round ${round}: reset_at $($st.vendors.claude.reset_at)") }
+    if (Test-Path -LiteralPath $smLock) { $raceBad.Add("round ${round}: lock left behind") }
 }
-$codes = @(foreach ($p in $procs) { [void]$p.StandardOutput.ReadToEnd(); [void]$p.StandardError.ReadToEnd(); $p.WaitForExit(); $p.ExitCode })
-$valid = $true
-try { $st = Read-DispStatus $sm } catch { $valid = $false }
-Check 'VS-STATUS-RACE every writer exits 0' (($codes | Where-Object { $_ -ne 0 }).Count) 0
-Check 'VS-STATUS-RACE file stays valid JSON' ($valid -and $null -ne $st) $true
-Check 'VS-STATUS-RACE the later reset_at wins' ([string]$st.vendors.claude.reset_at) (& $fmt $baseT.AddHours(6))
-Check 'VS-STATUS-RACE no lock left behind' (Test-Path -LiteralPath (Join-Path $sm.Main '.workflow/vendor-status.json.lock')) $false
+Check 'VS-STATUS-RACE 5 rounds of 6 writers: every exit 0, valid JSON, the later reset_at wins, no lock left' (Format-DispList $raceBad) 'none'
+# The lock is the held handle: a leftover lock file nobody holds is taken at once (no age wait); a held one is
+# waited on, then the writer fails and leaves it alone.
+[IO.File]::WriteAllText($smLock, '', $dispUtf8)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-Disp $sm.Main @('-SetStatus', 'claude=saver') $null
+$sw.Stop()
+Check 'VS-STATUS-RACE a leftover lock file with no holder is taken, then gone' "$($r.Code)|$([string](Read-DispStatus $sm).vendors.claude.state)|$(Test-Path -LiteralPath $smLock)" '0|saver|False'
+Check 'VS-STATUS-RACE ... without waiting for the old 30 s stale age' ($sw.Elapsed.TotalSeconds -lt 20) $true
+$held = [IO.FileStream]::new($smLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+try {
+    $r = Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null
+    Check 'VS-STATUS-RACE a held lock: the writer fails (70) and writes nothing' "$($r.Code)|$([string](Read-DispStatus $sm).vendors.claude.state)" '70|saver'
+    Check 'VS-STATUS-RACE a held lock is left alone' (Test-Path -LiteralPath $smLock) $true
+}
+finally { $held.Dispose() }
+Check 'VS-STATUS-RACE the released lock is gone' (Test-Path -LiteralPath $smLock) $false
 [void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null)
 
 $j = Invoke-Disp $sm.Main @('-Status', '-Json') $null
@@ -784,6 +922,7 @@ Check 'VS-STATUS-JSON every configured vendor appears' (($doc.vendors.Keys | Sor
 Check 'VS-STATUS-JSON missing entry defaults to ok with null metadata' ($doc.vendors['extra'] | ConvertTo-Json -Compress) '{"state":"ok","reset_at":null,"class":null,"auto":null,"source":null}'
 Check 'VS-STATUS-JSON future exhaustion keeps state and metadata' ($doc.vendors.codex | ConvertTo-Json -Compress) ('{"state":"exhausted","reset_at":"' + $future + '","class":"limit","auto":false,"source":"test"}')
 Check 'VS-STATUS-JSON expired unavailability reads ok' $doc.vendors.claude.state 'ok'
+Check 'VS-STATUS-JSON effective ok: reset_at and class null (as the text mode)' "$($null -eq $doc.vendors.claude.reset_at)|$($null -eq $doc.vendors.claude.class)|$($doc.vendors.claude.auto)|$($doc.vendors.claude.source)" 'True|True|True|test'
 Check 'VS-STATUS-JSON reads status without modifying it' ([IO.File]::ReadAllText($statusPath) -ceq $statusText) $true
 
 $statusDoc.vendors.codex.reset_at = $past
@@ -791,12 +930,14 @@ Write-DispFile $js.Main $statusRel ($statusDoc | ConvertTo-Json -Depth 4)
 $j = Invoke-Disp $js.Main @('-Status', '-Json') $null
 $doc = $j.Text | ConvertFrom-Json -AsHashtable -DateKind String
 Check 'VS-STATUS-JSON expired exhaustion reads ok' $doc.vendors.codex.state 'ok'
+Check 'VS-STATUS-JSON expired exhaustion: reset_at and class null' "$($null -eq $doc.vendors.codex.reset_at)|$($null -eq $doc.vendors.codex.class)" 'True|True'
 
 $statusDoc.vendors.codex.state = 'off'
 Write-DispFile $js.Main $statusRel ($statusDoc | ConvertTo-Json -Depth 4)
 $j = Invoke-Disp $js.Main @('-Status', '-Json') $null
 $doc = $j.Text | ConvertFrom-Json -AsHashtable -DateKind String
 Check 'VS-STATUS-JSON off stays off past reset_at' $doc.vendors.codex.state 'off'
+Check 'VS-STATUS-JSON off: reset_at null, class kept' "$($null -eq $doc.vendors.codex.reset_at)|$($doc.vendors.codex.class)" 'True|limit'
 
 # ---- VS-ROUTE-* (AC37) -----------------------------------------------------------------------------------------
 $rm = New-DispMain 'route' $null

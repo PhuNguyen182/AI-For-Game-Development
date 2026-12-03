@@ -19,6 +19,11 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
       (worktree changed: ...)`. A same-worktree resume that fails before any thread or turn event (or with a
       session-not-found error) runs once as that fresh exec, adding `Not verified: session not resumed (<cause>)`.
       Neither is an extra attempt.
+      Test-command: re-run (AC13, Security row 12) after a Done, or after a Partial whose only open item is the
+      Test-command the sandbox blocked (worker-rules.md; such a Partial becomes Done when the re-run passes). It runs
+      on the host for a runner the MXC sandbox cannot start (`dotnet test`/`vstest`: testhost loopback; a WindowsApps
+      exe such as Store pwsh; no `codex sandbox`), else under `codex sandbox` with the run's deny profile, falling back
+      to the host once when the sandbox could not start the runner. test.log says `# where: host` or `# where: sandbox`.
   -Attach <runId> [-MaxWaitSec 540]
       Waits for a detached run and prints its envelope (exit 0), or `Running: <runId>` again (exit 3).
   -SetStatus <vendor>=<state> [-ResetAt <iso>]
@@ -39,8 +44,8 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
   Read deny (D-016, D-020, D-022): every workspace-write run passes one permission profile that denies the home paths,
   <main>/<read_deny.main_paths> (Unity Editor caches) and every ignored Editor-cache or secret-path entry the main
   checkout holds (folders as folder entries, files as file entries), on the MXC Windows sandbox backend
-  (`-c windows.sandbox="mxc"` from exec_args; per-process deny, no ACL writes), for exec, exec resume and the
-  `codex sandbox` test re-run alike. Before each such run a canary pre-flight (no model call) proves the deny holds:
+  (`-c windows.sandbox="mxc"` from exec_args; per-process deny, no ACL writes), for exec, exec resume and a
+  sandboxed test re-run alike. Before each such run a canary pre-flight (no model call) proves the deny holds:
   a control read of a canary file outside the worktree must succeed, the same read under the run's deny profile plus
   the canary folder must be denied. Any other result is Blocked `vendor unavailable: sandbox`; no other backend and no
   run without the deny. Such files inside the worktree are refused. A read-only role is refused while any deny entry
@@ -208,7 +213,7 @@ function Write-Final($E, [int]$Code, [string]$RunDir) {
         try { [IO.File]::WriteAllText((Join-Path $RunDir 'envelope.txt'), $text + "`n", $script:Utf8) }
         catch { [Console]::Error.WriteLine("Warning: envelope.txt not written: $($_.Exception.Message)") }
     }
-    if ($script:PostLock) { Remove-Item -LiteralPath $script:PostLock -Force -ErrorAction SilentlyContinue }
+    if ($script:PostLock) { Exit-FileLock $script:PostLock; $script:PostLock = $null }
     [Console]::Out.Write($text + "`n")
     [Console]::Out.Flush()
     exit $Code
@@ -521,34 +526,39 @@ function Format-StateText($Doc, [string]$Vendor) {
     return $txt
 }
 
-# A lock file taken with CreateNew; a lock older than $StaleSec is a crashed holder's and is removed.
-function Enter-FileLock([string]$Lock, [double]$WaitSec, [double]$StaleSec) {
-    $lock = $Lock
+# The lock is an open handle, not a file's presence: <lock> opened OpenOrCreate with FileShare.None and held for the
+# critical section. A second opener fails (sharing violation, or delete pending) and retries. A holder that dies
+# releases the lock with its handle, so there is no age-based steal; a leftover file nobody holds is simply taken.
+# Windows: DeleteOnClose, so the file goes with the last handle. Elsewhere the file stays: unlinking a flock()ed file
+# lets a late opener lock the orphaned inode while a new file is locked too. statusline.ps1 takes the same lock.
+# Returns the open stream, or $null when the lock is held.
+function Open-LockFile([string]$Lock) {
+    $opt = if ($IsWindows) { [IO.FileOptions]::DeleteOnClose } else { [IO.FileOptions]::None }
+    try { return [IO.FileStream]::new($Lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, $opt) }
+    catch [IO.DirectoryNotFoundException] { throw }
+    catch [IO.IOException], [UnauthorizedAccessException] { return $null }
+}
+function Enter-FileLock([string]$Lock, [double]$WaitSec) {
     $deadline = [DateTime]::UtcNow.AddSeconds($WaitSec)
     while ($true) {
-        try {
-            $fs = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-            $fs.Dispose()
-            return $lock
-        }
-        catch [IO.IOException], [UnauthorizedAccessException] { }
-        try {
-            if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lock)).TotalSeconds -gt $StaleSec) {
-                Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; continue
-            }
-        }
-        catch { }
-        if ([DateTime]::UtcNow -ge $deadline) { throw "$lock is held by another writer" }
+        $fs = Open-LockFile $Lock
+        if ($fs) { return $fs }
+        if ([DateTime]::UtcNow -ge $deadline) { throw "$Lock is held by another writer" }
         Start-Sleep -Milliseconds 20
     }
 }
+function Exit-FileLock($Stream) {
+    if ($Stream) { try { $Stream.Dispose() } catch { } }
+}
 
-# Writes one vendor's entry under the lock, temp file then rename. The same state keeps the later reset_at; a run
-# event never replaces `off` (only -SetStatus does). Returns the entry as written (or kept).
+# Writes one vendor's entry under the lock, temp file then rename. The later reset_at wins: the same state keeps the
+# later one, and a run event never cuts short an exhausted or unavailable entry whose reset_at is still ahead and later
+# than its own (that entry's state, class and reset_at stay). A run event never replaces `off` (only -SetStatus does).
+# Returns the entry as written (or kept).
 function Update-VendorStatus([string]$Path, [string]$Vendor, [hashtable]$New, [switch]$Manual) {
     $dir = Split-Path $Path -Parent
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-    $lock = Enter-FileLock "$Path.lock" 2 30
+    $lock = Enter-FileLock "$Path.lock" 2
     try {
         $doc = Read-StatusDoc $Path
         if (-not $doc) { $doc = @{ version = 1; vendors = @{} } }
@@ -561,9 +571,13 @@ function Update-VendorStatus([string]$Path, [string]$Vendor, [hashtable]$New, [s
         if ($old) {
             if ($old.Contains('used_pct')) { $entry.used_pct = $old.used_pct }
             if ($old.Contains('auto')) { $entry.auto = [bool]$old.auto }
-            if ([string]$old.state -eq $entry.state -and $old.reset_at -and $entry.reset_at) {
-                $a = ConvertTo-Time ([string]$old.reset_at); $b = ConvertTo-Time ([string]$entry.reset_at)
-                if ($a -and $b -and $a -gt $b) { $entry.reset_at = [string]$old.reset_at; if ($old.class) { $entry.class = $old.class } }
+            $a = ConvertTo-Time ([string]$old.reset_at); $b = ConvertTo-Time ([string]$entry.reset_at)
+            if ([string]$old.state -eq $entry.state -and $a -and $b -and $a -gt $b) {
+                $entry.reset_at = [string]$old.reset_at; if ($old.class) { $entry.class = $old.class }
+            }
+            elseif (-not $Manual -and [string]$old.state -in 'exhausted', 'unavailable' -and $a -and $a -gt [DateTimeOffset]::Now -and (-not $b -or $a -gt $b)) {
+                $entry.state = [string]$old.state; $entry.reset_at = [string]$old.reset_at; $entry.class = $old.class
+                if ($old.source) { $entry.source = [string]$old.source }
             }
         }
         $vendors = [ordered]@{}
@@ -572,7 +586,7 @@ function Update-VendorStatus([string]$Path, [string]$Vendor, [hashtable]$New, [s
         Write-JsonFile $Path ([ordered]@{ version = 1; vendors = $vendors })
         return $entry
     }
-    finally { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+    finally { Exit-FileLock $lock }
 }
 
 # The vendor to try next after codex stops: the first chain entry, in walk order, that is not codex and is usable.
@@ -681,8 +695,9 @@ function Read-Brief([string]$Text) {
     if ($b.Step -notin 'serial', 'lanes', 'fix', 'framework') { Stop-Usage "Step: '$($b.Step)' is not serial, lanes, fix or framework" }
     $scopeRaw = Get-Marker $Text 'Files-in-scope'
     if ($null -eq $scopeRaw) { Stop-Usage "the brief has no 'Files-in-scope:' line" }
-    $b.Scope = @(foreach ($s in ($scopeRaw -split '[,;\s]+')) {
-            $p = ConvertTo-RelPath $s $b.Worktree
+    # Entries are separated by , or ; only: a path may hold spaces (a Unity Assets/ tree often does).
+    $b.Scope = @(foreach ($s in ($scopeRaw -split '[,;]')) {
+            $p = ConvertTo-RelPath $s.Trim() $b.Worktree
             if ($p -and $p -ne 'none') { $p }
         })
 
@@ -917,6 +932,9 @@ function Get-ChildEnv([string]$TempDir) {
         $map[$n] = [string]$e.Value
     }
     if ($TempDir) { foreach ($n in 'TEMP', 'TMP', 'TMPDIR') { $map[$n] = $TempDir } }
+    # Review r1 S1 residual: a hook command resolved through cmd.exe must not pick a worker-planted exe from the
+    # worktree (the cwd) before PATH.
+    $map['NoDefaultCurrentDirectoryInExePath'] = '1'
     return $map
 }
 
@@ -1261,29 +1279,99 @@ function Get-ResetAt($Codex, [string]$Text) {
     return $now.AddMinutes([double]$Codex.cooldown_minutes)
 }
 
-function Invoke-TestRerun($Ctx, [string]$RunDir) {
+# Where the Test-command re-run goes (Security row 12: a host re-run is the main session's own trust). Host when the
+# runner cannot work inside the MXC sandbox: codex sandbox missing; an exe under WindowsApps (Store pwsh and the
+# app-execution aliases cannot start there, P4, L-020); `dotnet test` / `dotnet vstest` (the VSTest testhost talks to
+# its runner over loopback, which the network-off sandbox blocks, L-021, L-029). Else the sandbox. Returns @{ Where; Why }.
+function Get-RerunPlace($Ctx) {
+    $exe = [string]$Ctx.testExe
+    $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+    $sub = if (@($Ctx.testArgv).Count -gt 1) { ([string]@($Ctx.testArgv)[1]).ToLowerInvariant() } else { '' }
+    if (-not [bool]$Ctx.sandboxAvailable) { return @{ Where = 'host'; Why = 'codex sandbox is not available' } }
+    if ($exe -match '(?i)[\\/]WindowsApps[\\/]') { return @{ Where = 'host'; Why = 'a WindowsApps exe cannot start inside the sandbox' } }
+    if ($name -ieq 'dotnet' -and $sub -in 'test', 'vstest') { return @{ Where = 'host'; Why = 'the VSTest testhost needs loopback, which the network-off sandbox blocks' } }
+    return @{ Where = 'sandbox'; Why = $null }
+}
+
+# A sandbox re-run whose runner never got going: the exe did not start, or the output names a sandbox start failure
+# (vendors.json unavailable_patterns.sandbox) or a blocked runner (testhost / loopback socket, access to the runner).
+# A test that ran and failed is not one of these.
+$script:SandboxBlockedPatterns = @(
+    '(?i)\btesthost\b[^\r\n]*(?:connect|socket|exited|timed? ?out|failed|could not)',
+    '(?i)(?:could not|failed to|unable to) (?:connect to|negotiate with) (?:the )?test ?host',
+    '(?i)an attempt was made to access a socket in a way forbidden',
+    '(?i)\bvstest\b[^\r\n]*(?:connection|socket)[^\r\n]*(?:refused|failed|timed? ?out)',
+    '(?i)the system cannot (?:execute|run) the specified program',
+    '(?i)(?:cannot|could not|failed to|unable to) (?:launch|start|create process|spawn)\b[^\r\n]*(?:access is denied|permission denied|sandbox)')
+function Test-SandboxBlockedRun($R, $Codex) {
+    if ($R.StartError) { return $true }
+    if ($null -ne $R.Code -and [int]$R.Code -eq 0) { return $false }
+    $text = [string]$R.Out + "`n" + [string]$R.Err
+    if ($text.Length -gt 256KB) { $text = $text.Substring(0, 128KB) + "`n" + $text.Substring($text.Length - 128KB) }
+    $pats = @($script:SandboxBlockedPatterns)
+    if ($Codex -and $Codex.unavailable_patterns -and $Codex.unavailable_patterns.Contains('sandbox')) { $pats += @($Codex.unavailable_patterns['sandbox']) }
+    return [bool](Find-PatternHit $pats @($text))
+}
+
+function Write-TestLog([string]$Path, $Ctx, [string]$Where, $R, [string]$Note) {
+    $head = "# argv: $(@($Ctx.testArgv) | ConvertTo-Json -Compress)`n# where: $Where`n"
+    if ($Note) { $head += "# note: $Note`n" }
+    $head += "# exit: $($R.Code) timedOut: $($R.TimedOut) startError: $($R.StartError)`n"
+    [IO.File]::WriteAllText($Path, $head + $R.Out + "`n# stderr`n" + $R.Err, $script:Utf8)
+}
+
+# Re-runs the Test-command in the worktree, in the sandbox or on the host (Get-RerunPlace). A sandbox run that could
+# not start the runner is re-run once on the host; its log is kept as test-sandbox.log. test.log holds the run that
+# gives the verdict, with `# where: host | sandbox`. Returns @{ Code; TimedOut; StartError; Where; Log; Note }.
+function Invoke-TestRerun($Ctx, [string]$RunDir, $Codex) {
     $log = Join-Path $RunDir 'test.log'
     $envMap = Get-ChildEnv ([string]$Ctx.tmpDir)
     New-Item -ItemType Directory -Force ([string]$Ctx.tmpDir) | Out-Null
     $exe = [string]$Ctx.testExe
     $rest = @($Ctx.testArgv | Select-Object -Skip 1)
-    # codex sandbox needs an absolute exe it can start; a WindowsApps package or alias path fails there (P4).
-    $useSandbox = [bool]$Ctx.sandboxAvailable -and $exe -notmatch '(?i)[\\/]WindowsApps[\\/]'
     $timeout = [int][Math]::Max(60, [Math]::Min([double]$Ctx.totalTimeoutSec, 1800))
-    if ($useSandbox) {
+    $place = Get-RerunPlace $Ctx
+    $note = $place.Why
+    if ($place.Where -eq 'sandbox') {
         $profileArgs = @($Ctx.backendArgs | Where-Object { $_ })
         $profileArgs += if ($Ctx.denyProfile) { @($Ctx.denySandboxArgs | Where-Object { $_ }) + @('-P', [string]$Ctx.denyProfile) } else { @('-P', ':workspace') }
         $argv = @('sandbox') + $profileArgs + @('-C', [string]$Ctx.wt, '--', $exe) + $rest
         $r = Invoke-Proc -Exe ([string]$Ctx.exe) -Argv $argv -Cwd ([string]$Ctx.wt) -EnvMap $envMap -TimeoutSec $timeout
-        $where = 'codex sandbox'
+        if (-not $r.TimedOut -and (Test-SandboxBlockedRun $r $Codex)) {
+            $sbLog = Join-Path $RunDir 'test-sandbox.log'
+            Write-TestLog $sbLog $Ctx 'sandbox' $r 'the runner could not start inside the sandbox; re-run on the host'
+            $why = if ($r.StartError) { "did not start: $($r.StartError)" } else { "exit $($r.Code)" }
+            $note = "the sandbox run could not start the runner ($why, log $sbLog)"
+            $place = @{ Where = 'host'; Why = $note }
+        }
+        else { $note = $null }
     }
-    else {
+    if ($place.Where -eq 'host') {
         $r = Invoke-Proc -Exe $exe -Argv $rest -Cwd ([string]$Ctx.wt) -EnvMap $envMap -TimeoutSec $timeout
-        $where = 'host'
     }
-    $head = "# argv: $(@($Ctx.testArgv) | ConvertTo-Json -Compress)`n# where: $where`n# exit: $($r.Code) timedOut: $($r.TimedOut) startError: $($r.StartError)`n"
-    [IO.File]::WriteAllText($log, $head + $r.Out + "`n# stderr`n" + $r.Err, $script:Utf8)
-    return @{ Code = $r.Code; TimedOut = $r.TimedOut; StartError = $r.StartError; Where = $where; Log = $log }
+    Write-TestLog $log $Ctx $place.Where $r $note
+    return @{ Code = $r.Code; TimedOut = $r.TimedOut; StartError = $r.StartError; Where = $place.Where; Log = $log; Note = $note }
+}
+
+# True when a worker Partial has one open item only: the Test-command it could not start inside the sandbox
+# (worker-rules.md: a `not_verified` entry starting `Test-command blocked by the sandbox:`; or, from an older worker,
+# one naming the Test-command or its tests with a start failure). Every `verified` fail must be that same start
+# failure, and infeasible and needs_main_gd must be none. The dispatcher's re-run then gives the verdict.
+function Test-SandboxOnlyPartial($Result, $Ctx) {
+    if ([string]$Result.status -ne 'Partial' -or -not $Ctx.testArgv) { return $false }
+    foreach ($f in 'infeasible', 'needs_main_gd') { $v = ([string]$Result[$f]).Trim(); if ($v -and $v -ne 'none') { return $false } }
+    $exeName = [regex]::Escape([IO.Path]::GetFileNameWithoutExtension([string]@($Ctx.testArgv)[0]))
+    $cause = '(?i)sandbox|testhost|loopback|socket|access (?:is )?denied|permission denied|could not (?:launch|start|run|access)|cannot (?:launch|start|run|access)|failed to (?:launch|start)|did not start|not start'
+    $names = "(?i)Test-command|\btests?\b|\bsuite\b|\b$exeName\b"
+    $isBlocked = { param($t) ([string]$t -match '(?i)^\s*Test-command blocked by the sandbox\b') -or (([string]$t -match $names) -and ([string]$t -match $cause)) }
+    $hit = $false
+    foreach ($x in @($Result.not_verified)) { if (& $isBlocked $x) { $hit = $true } }
+    foreach ($v in @($Result.verified)) {
+        $res = [string]$v.result
+        if ($res -notmatch '(?i)^\s*fail') { continue }
+        if (& $isBlocked ("$($v.check) $res")) { $hit = $true } else { return $false }
+    }
+    return $hit
 }
 
 function Get-RunEnvelope([string]$RunDir) {
@@ -1333,7 +1421,7 @@ function Get-RunEnvelope([string]$RunDir) {
     $actual = @(Get-ChangedPaths $before $after)
     $refused = [Collections.Generic.List[string]]::new()
     $diff = Get-WorktreeDiff $wt ([string]$ctx.base) $RunDir
-    foreach ($p in @(Find-AddedSecrets $diff.Text)) { $refused.Add($p) }
+    foreach ($p in @(Find-AddedSecrets $diff.Text -NoExempt)) { $refused.Add($p) }
     foreach ($p in @(Find-ForbiddenFiles $wt $diff.Changes)) { $refused.Add($p) }
     $always = @($cfg.always_refused)
     $protected = @($cfg.protected_paths)
@@ -1379,7 +1467,7 @@ function Get-RunEnvelope([string]$RunDir) {
             $entry = $null
             try { $entry = Update-VendorStatus $statusPath 'codex' @{ state = 'exhausted'; reset_at = (Format-Time $reset); class = 'limit'; source = "run:$($ctx.runId)" } }
             catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
-            $until = if ($entry -and $entry.reset_at) { [string]$entry.reset_at } else { Format-Time $reset }
+            $until = if ($entry -and [string]$entry.state -eq 'exhausted' -and $entry.reset_at) { [string]$entry.reset_at } else { Format-Time $reset }
             $doc = Read-StatusDoc $statusPath
             $E.Status = 'Blocked'
             $E.Summary = "vendor exhausted until $until"
@@ -1500,10 +1588,19 @@ function Get-RunEnvelope([string]$RunDir) {
     else { $E.Verified.Add('dispatcher Files-in-scope: pass') }
     $E.Verified.Add('dispatcher diff secret and protected-path scan: pass')
 
+    # A Partial whose only open item is the Test-command the sandbox blocked is re-run too: a pass makes it Done.
+    $sandboxOnly = Test-SandboxOnlyPartial $result $ctx
     if ($ctx.testArgv) {
-        if ($ws -eq 'Done') {
-            $t = Invoke-TestRerun $ctx $RunDir
-            if ($t.Code -eq 0) { $E.Verified.Add("dispatcher test re-run ($($t.Where)): pass - exit 0, log $($t.Log)") }
+        if ($ws -eq 'Done' -or $sandboxOnly) {
+            $t = Invoke-TestRerun $ctx $RunDir $codex
+            if ($t.Note) { $E.Verified.Add("dispatcher test re-run place: $($t.Where) - $($t.Note)") }
+            if ($t.Code -eq 0) {
+                $E.Verified.Add("dispatcher test re-run ($($t.Where)): pass - exit 0, log $($t.Log)")
+                if ($sandboxOnly) {
+                    $E.Status = 'Done'
+                    $E.Verified.Add('dispatcher worker Partial -> Done: its only open item was the Test-command the sandbox blocked; the re-run above is the verdict')
+                }
+            }
             else {
                 $why = if ($t.TimedOut) { 'timed out' } elseif ($t.StartError) { "did not start: $($t.StartError)" } else { "exit $($t.Code)" }
                 $findings.Add("Test-command re-run failed ($why)")
@@ -1518,10 +1615,11 @@ function Get-RunEnvelope([string]$RunDir) {
     if ($ctx.canary) { $E.Verified.Add("dispatcher read-deny canary before the run: $($ctx.canary)") }
     $summary = ConvertTo-OneLine $result.summary
     if ($findings.Count) {
-        if ($ws -eq 'Done') { $E.Status = 'Partial' }
+        if ($E.Status -eq 'Done') { $E.Status = 'Partial' }
         $E.Summary = "Dispatcher: $($findings -join '; '). Worker: $summary"
         if ($patchNote) { $E.Limitations.Add($patchNote) }
     }
+    elseif ($sandboxOnly -and $E.Status -eq 'Done') { $E.Summary = "Dispatcher: Done - the worker's Partial was only the Test-command the sandbox blocked, and the re-run passed. Worker: $summary" }
     else { $E.Summary = $summary }
     return $E
 }
@@ -1535,13 +1633,13 @@ function Complete-Run([string]$RunDir, [string]$RunId, [int]$WaitSec) {
     $lock = Join-Path $RunDir 'post.lock'
     while ($true) {
         if (Test-Path -LiteralPath $envFile) { [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
-        try { $fs = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $fs.Dispose(); break }
-        catch [IO.IOException], [UnauthorizedAccessException] { }
-        try { if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lock)).TotalSeconds -gt 900) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; continue } } catch { }
+        $script:PostLock = Open-LockFile $lock
+        if ($script:PostLock) { break }
         if ([DateTime]::UtcNow -ge $deadline) { [Console]::Out.WriteLine("Running: $RunId"); exit 3 }
         Start-Sleep -Milliseconds 250
     }
-    $script:PostLock = $lock
+    # The holder before this one may have written the envelope just before it let go.
+    if (Test-Path -LiteralPath $envFile) { Exit-FileLock $script:PostLock; [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
     try { $E = Get-RunEnvelope $RunDir }
     catch { Stop-Internal "post-check failed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)); the worktree is unreviewed" $RunDir }
     try {
@@ -1741,7 +1839,17 @@ function Invoke-BriefMode([int]$WaitSec) {
         Write-Final $E 0 $runDir
     }
 
-    $chainDoc = $doc
+    # AC34: a pre-start start, auth or sandbox failure marks codex unavailable (now + cooldown_minutes), so -Route and
+    # the next dispatch skip it until then; Next-vendor comes from the document as re-read after the write.
+    $markUnavailable = {
+        param([string]$Class)
+        $reset = [DateTimeOffset]::Now.AddMinutes([double]$codex.cooldown_minutes)
+        try { [void](Update-VendorStatus $statusPath 'codex' @{ state = 'unavailable'; reset_at = (Format-Time $reset); class = $Class; source = "run:$runId" }) }
+        catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
+        $d = Read-StatusDoc $statusPath
+        if (-not $d) { $d = $doc }
+        $E.NextVendor = Get-NextVendor $cfg $chainName $d
+    }
     $exe = Resolve-VendorExe $codex
     $loginEnv = Get-ChildEnv $null
     $login = $null
@@ -1752,24 +1860,20 @@ function Invoke-BriefMode([int]$WaitSec) {
         if ($login.StartError) { $exe.Problem = "codex did not start: $($login.StartError)" }
     }
     if ($exe.Problem) {
-        $reset = [DateTimeOffset]::Now.AddMinutes([double]$codex.cooldown_minutes)
-        try { [void](Update-VendorStatus $statusPath 'codex' @{ state = 'unavailable'; reset_at = (Format-Time $reset); class = 'start'; source = "run:$runId" }) }
-        catch { $E.Limitations.Add("vendor-status.json not written: $($_.Exception.Message)") }
-        $chainDoc = Read-StatusDoc $statusPath
+        & $markUnavailable 'start'
         $E.Summary = 'vendor unavailable: start'
         $E.Refused.Add($exe.Problem)
         $E.Attempts = & $notCounted 'vendor unavailable: start'
         $E.NeedsMainGd = 'install codex'
-        $E.NextVendor = Get-NextVendor $cfg $chainName $chainDoc
         $E.Next = 'Next-vendor in the same worktree (routing.md Stop rule)'
         Write-Final $E 0 $runDir
     }
     if ($login.TimedOut -or $login.Code -ne 0) {
+        & $markUnavailable 'auth'
         $E.Summary = 'vendor unavailable: auth'
         $E.Verified.Add("codex login status: $(if ($login.TimedOut) { 'timed out' } else { "exit $($login.Code)" })")
         $E.Attempts = & $notCounted 'vendor unavailable: auth'
         $E.NeedsMainGd = 'run codex login'
-        $E.NextVendor = Get-NextVendor $cfg $chainName $doc
         $E.Next = 'tell the main GD; Next-vendor in the same worktree meanwhile (routing.md Stop rule)'
         Write-Final $E 0 $runDir
     }
@@ -1811,11 +1915,11 @@ function Invoke-BriefMode([int]$WaitSec) {
         if (-not $backendArgs) { $backendArgs = @() }
         $bad = Test-DenyCanary $exe.Path $codex $backendArgs $main $wt @($mainDeny) $runDir $loginEnv
         if ($bad) {
+            & $markUnavailable 'sandbox'
             $E.Summary = 'vendor unavailable: sandbox'
             $E.Refused.Add("read-deny canary: $($bad.Why)")
             $E.Attempts = & $notCounted 'vendor unavailable: sandbox'
             $E.NeedsMainGd = if ($bad.Mxc) { $script:MxcNeeds } else { 'the Codex read deny did not block the canary read (D-022): no Codex worker runs until it does' }
-            $E.NextVendor = Get-NextVendor $cfg $chainName $doc
             $E.Next = 'tell the main GD; Next-vendor in the same worktree meanwhile (routing.md Stop rule)'
             Write-Final $E 0 $runDir
         }
@@ -1938,21 +2042,21 @@ function Invoke-BriefMode([int]$WaitSec) {
     Write-JsonFile (Join-Path $runDir 'context.json') $ctx
     $runs = Join-Path $main '.workflow/runs'
     New-Item -ItemType Directory -Force $runs | Out-Null
-    $dlock = Enter-FileLock (Join-Path $runs '.dispatch.lock') 20 120
+    $dlock = Enter-FileLock (Join-Path $runs '.dispatch.lock') 20
     try {
         if ($maxParallel -gt 0) {
             $live = Get-LiveRuns $main
             if ($live.Count -ge $maxParallel) {
                 Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
                 & $busy $live
-                Remove-Item -LiteralPath $dlock -Force -ErrorAction SilentlyContinue
+                Exit-FileLock $dlock
                 Write-Final $E 0 $runDir
             }
         }
         [IO.File]::WriteAllText((Join-Path $runs $runId), $runDir + "`n", $script:Utf8)
         Start-Runner $runDir
     }
-    finally { Remove-Item -LiteralPath $dlock -Force -ErrorAction SilentlyContinue }
+    finally { Exit-FileLock $dlock }
     Complete-Run $runDir $runId $WaitSec
 }
 
@@ -2007,10 +2111,12 @@ function Invoke-StatusMode {
         $vendors = [ordered]@{}
         foreach ($n in $cfg.vendors.Keys) {
             $e = Get-VendorEntry $doc $n
+            $st = Get-EffectiveState $doc $n
+            # As the text mode: an expired entry (effective ok) shows no reset_at or class; off shows no reset_at.
             $vendors[$n] = [ordered]@{
-                state = Get-EffectiveState $doc $n
-                reset_at = $e.reset_at
-                class = $e.class
+                state = $st
+                reset_at = $(if ($st -in 'ok', 'off') { $null } else { $e.reset_at })
+                class = $(if ($st -eq 'ok') { $null } else { $e.class })
                 auto = $e.auto
                 source = $e.source
             }
@@ -2171,7 +2277,7 @@ function Write-SettingsText([string]$Path, [string]$Text, [bool]$Bom) {
 function Set-ClaudeAuto([string]$Path, [bool]$On) {
     $dir = Split-Path $Path -Parent
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-    $lock = Enter-FileLock "$Path.lock" 2 30
+    $lock = Enter-FileLock "$Path.lock" 2
     try {
         $doc = Read-StatusDoc $Path
         if (-not $doc) { throw "$Path is not a vendor status document; -SetStatus codex=ok rewrites it" }
@@ -2186,7 +2292,7 @@ function Set-ClaudeAuto([string]$Path, [bool]$On) {
         Write-JsonFile $Path ([ordered]@{ version = 1; vendors = $vendors })
         return $entry
     }
-    finally { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+    finally { Exit-FileLock $lock }
 }
 
 function Invoke-SetAutoMode {

@@ -12,9 +12,10 @@ response; each may be absent).
 Writes only when <main>/.workflow/vendor-status.json has claude.auto true and at least one window is present:
 claude.used_pct = the larger window, state `stop` at >= claude_saver.stop_pct, `saver` at >= claude_saver.enter_pct
 (.claude/vendors/vendors.json of <main>), else `ok`; reset_at = that window's resets_at (none for `ok`). The write
-follows dispatch-external.ps1's status-file contract: lock file <file>.lock taken with CreateNew (a lock older than
-30 s is a crashed holder's), the document re-read under the lock, vendors sorted by name, temp file then rename,
-UTF-8 without BOM. It never waits more than 0.5 s for the lock and skips the write when the value is unchanged.
+follows dispatch-external.ps1's status-file contract: the lock is <file>.lock held open with FileShare.None
+(DeleteOnClose on Windows; a dead holder releases it with its handle, no age-based steal), the document re-read under
+the lock, vendors sorted by name, temp file then rename, UTF-8 without BOM. It never waits more than 0.5 s for the
+lock and skips the write when the value is unchanged.
 Never blocks the UI and never throws to it: any error prints the line with `-` as the state, writes nothing, exit 0.
 ASCII source; runs on Windows PowerShell 5.1 and PowerShell 7.
 #>
@@ -104,23 +105,20 @@ function Read-StatusDoc([string]$Path) {
     return $doc
 }
 
-# The dispatcher's lock: CreateNew on <file>.lock; a lock older than 30 s is removed. Gives up after 0.5 s.
+# The dispatcher's lock (dispatch-external.ps1 Open-LockFile): <file>.lock held open OpenOrCreate with FileShare.None
+# for the write, DeleteOnClose on Windows. A held lock fails to open; a dead holder's handle is gone with it, so a
+# leftover file is simply taken; nothing is ever removed by age. Returns the open stream, or $null after 0.5 s.
 function Enter-StatusLock([string]$Lock) {
+    $onWindows = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+    $opt = [IO.FileOptions]::None
+    if ($onWindows) { $opt = [IO.FileOptions]::DeleteOnClose }
     $deadline = [DateTime]::UtcNow.AddMilliseconds(500)
     while ($true) {
         try {
-            $fs = [IO.File]::Open($Lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-            $fs.Dispose()
-            return $true
+            return (New-Object IO.FileStream -ArgumentList $Lock, ([IO.FileMode]::OpenOrCreate), ([IO.FileAccess]::ReadWrite), ([IO.FileShare]::None), 1, $opt)
         }
         catch { }
-        if ([DateTime]::UtcNow -ge $deadline) { return $false }
-        try {
-            if ([IO.File]::Exists($Lock) -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($Lock)).TotalSeconds -gt 30) {
-                Remove-Item -LiteralPath $Lock -Force -ErrorAction SilentlyContinue; continue
-            }
-        }
-        catch { }
+        if ([DateTime]::UtcNow -ge $deadline) { return $null }
         Start-Sleep -Milliseconds 20
     }
 }
@@ -198,8 +196,9 @@ try {
         if ($pct -ge $stop) { $derived = 'stop' } elseif ($pct -ge $enter) { $derived = 'saver' }
         if ($derived -eq 'ok') { $reset = $null }
         $used = [math]::Round([double]$pct, 1)
-        $lock = "$statusPath.lock"
-        if (-not (Enter-StatusLock $lock)) { throw "$lock is held by another writer" }
+        $lockPath = "$statusPath.lock"
+        $lock = Enter-StatusLock $lockPath
+        if (-not $lock) { throw "$lockPath is held by another writer" }
         try {
             $doc = Read-StatusDoc $statusPath
             if (-not (Test-AutoOn $doc)) { $shown = Get-StateText $doc }
@@ -222,7 +221,7 @@ try {
                 $shown = $derived
             }
         }
-        finally { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+        finally { try { $lock.Dispose() } catch { } }
     }
     $state = $shown
 }

@@ -214,12 +214,20 @@ $r = Invoke-AutoLine $m2 '{not json'
 Check 'VS-AUTO-statusline-writes malformed stdin: exit 0, line printed, no write' "$($r.Code)|$($r.Line)|$((Get-AutoBytes $st2) -eq $before)" "0|- $autoDot 5h - $autoDot week - $autoDot ok|True"
 $r = Invoke-AutoLine $m2 ''
 Check 'VS-AUTO-statusline-writes empty stdin: exit 0, no write' "$($r.Code)|$((Get-AutoBytes $st2) -eq $before)" '0|True'
+# The lock is a held handle (dispatch-external.ps1 Open-LockFile): an open FileShare.None stream blocks the write.
 $lock2 = "$st2.lock"
+$held2 = [IO.FileStream]::new($lock2, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+try {
+    $r = Invoke-AutoLine $m2 (New-AutoInput 95 10 $autoFiveReset $autoWeekReset)
+    Check 'VS-AUTO-statusline-writes lock held: no write, state shown as -, exit 0' "$($r.Code)|$((Get-AutoBytes $st2) -eq $before)|$($r.Line.EndsWith("$autoDot -"))" '0|True|True'
+    Check 'VS-AUTO-statusline-writes lock held: the other writer''s lock is left alone' (Test-Path -LiteralPath $lock2) $true
+}
+finally { $held2.Dispose() }
+# A leftover lock file nobody holds (a dead holder) is taken at once and goes with the write; no age-based steal.
 [IO.File]::WriteAllText($lock2, '', $autoUtf8)
 $r = Invoke-AutoLine $m2 (New-AutoInput 95 10 $autoFiveReset $autoWeekReset)
-Check 'VS-AUTO-statusline-writes lock held: no write, state shown as -, exit 0' "$($r.Code)|$((Get-AutoBytes $st2) -eq $before)|$($r.Line.EndsWith("$autoDot -"))" '0|True|True'
-Check 'VS-AUTO-statusline-writes lock held: the other writer''s lock is left alone' (Test-Path -LiteralPath $lock2) $true
-Remove-Item -LiteralPath $lock2 -Force
+Check 'VS-AUTO-statusline-writes leftover lock with no holder: taken, written, gone' "$($r.Code)|$([string](Read-AutoStatus $m2).vendors.claude.state)|$(Test-Path -LiteralPath $lock2)" '0|stop|False'
+[void](Invoke-AutoLine $m2 (New-AutoInput 69.96 12 $autoFiveReset $autoWeekReset))
 [void](Invoke-AutoTool $m2 @('-SetStatus', 'codex=off'))
 [void](Invoke-AutoLine $m2 (New-AutoInput 95 10 $autoFiveReset $autoWeekReset))
 $d = Read-AutoStatus $m2
