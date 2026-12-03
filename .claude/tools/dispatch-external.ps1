@@ -10,6 +10,11 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
       Risk flag:, Step:, Files-in-scope:; optional Test-command: (JSON argv), Resume-session:, Partial state from <v>:,
       Downgrade-approved: D-###. Pre-checks, then starts `codex exec` in the worktree through a detached runner and
       waits up to -MaxWaitSec. Prints the envelope (exit 0), or `Running: <runId>` (exit 3) while the run goes on.
+      Resume-session: <id> -> `codex exec resume <id> ... -`: no --cd and no --sandbox (resume takes neither); the
+      process runs in the worktree and the prompt leads with its path; read-only roles pass -c sandbox_mode="read-only".
+      A resume that fails before any thread or turn event (or with a session-not-found error) runs once as a fresh
+      `codex exec` in the same worktree, with the earlier envelope's Summary and Changed (AC36), and the envelope adds
+      `Not verified: session not resumed (<cause>)`. Not an extra attempt.
   -Attach <runId> [-MaxWaitSec 540]
       Waits for a detached run and prints its envelope (exit 0), or `Running: <runId>` again (exit 3).
   -SetStatus <vendor>=<state> [-ResetAt <iso>]
@@ -945,62 +950,97 @@ function Save-ExitInfo([string]$RunDir, [hashtable]$Info) {
     try { [IO.File]::Move($tmp, $file, $false) } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
 
-# -RunWorker: the detached runner. Starts codex, streams its stdout to events.jsonl, enforces the total cap (kills the
-# process tree), writes exit.json. Writes nothing to stdout.
+# One codex process: argv, prompt on stdin, stdout to events.jsonl, stderr to stderr.txt, working folder = the
+# worktree (exec resume has no --cd). Kills the process tree at $Deadline. Returns { code; timedOut; startError }.
+function Invoke-CodexOnce($Ctx, [string]$RunDir, [object[]]$Argv, [string]$Prompt, [DateTime]$Deadline) {
+    $info = @{ code = $null; timedOut = $false; startError = $null }
+    $psi = [Diagnostics.ProcessStartInfo]::new([string]$Ctx.exe)
+    foreach ($a in @($Argv)) { $psi.ArgumentList.Add([string]$a) }
+    $psi.WorkingDirectory = [string]$Ctx.wt
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $script:Utf8
+    $psi.StandardErrorEncoding = $script:Utf8
+    $psi.StandardInputEncoding = $script:Utf8
+    $envMap = Get-ChildEnv ([string]$Ctx.tmpDir)
+    $psi.Environment.Clear()
+    foreach ($k in $envMap.Keys) { $psi.Environment[$k] = $envMap[$k] }
+    try { $p = [Diagnostics.Process]::Start($psi) }
+    catch { $info.startError = $_.Exception.Message; return $info }
+    $events = [IO.StreamWriter]::new((Join-Path $RunDir 'events.jsonl'), $false, $script:Utf8)
+    $events.AutoFlush = $true
+    try {
+        $errTask = $p.StandardError.ReadToEndAsync()
+        try { $p.StandardInput.Write($Prompt); $p.StandardInput.Close() } catch { }
+        $timedOut = $false
+        while (-not $timedOut) {
+            $t = $p.StandardOutput.ReadLineAsync()
+            while (-not $t.Wait(500)) { if ([DateTime]::UtcNow -ge $Deadline) { $timedOut = $true; break } }
+            if ($timedOut) { break }
+            $line = $t.Result
+            if ($null -eq $line) { break }
+            $events.WriteLine($line)
+        }
+        if (-not $timedOut) {
+            $left = [Math]::Max(1000, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            if (-not $p.WaitForExit([int][Math]::Min($left, [int]::MaxValue))) { $timedOut = $true }
+        }
+        if ($timedOut) {
+            $info.timedOut = $true
+            try { $p.Kill($true) } catch { }
+            [void]$p.WaitForExit(15000)
+        }
+        else { $p.WaitForExit(); $info.code = $p.ExitCode }
+        $errText = if ($errTask.Wait(10000)) { $errTask.Result } else { '' }
+        [IO.File]::WriteAllText((Join-Path $RunDir 'stderr.txt'), $errText, $script:Utf8)
+    }
+    finally { $events.Dispose(); $p.Dispose() }
+    return $info
+}
+
+# True when a resume never got going: a non-zero exit with no thread or turn event, or a session-not-found error.
+function Test-ResumeFailed([string]$RunDir, $Info) {
+    if ($Info.timedOut -or $Info.startError -or $null -eq $Info.code -or [int]$Info.code -eq 0) { return $false }
+    $err = ''
+    $errPath = Join-Path $RunDir 'stderr.txt'
+    if (Test-Path -LiteralPath $errPath) { $err = [IO.File]::ReadAllText($errPath, $script:Utf8) }
+    if ($err -match '(?i)(?:no (?:session|rollout|conversation|thread) found|(?:session|rollout|conversation|thread)[^\r\n]{0,80}not found|could not find (?:session|rollout|conversation|thread)|unknown session)') { return $true }
+    $evPath = Join-Path $RunDir 'events.jsonl'
+    if (Test-Path -LiteralPath $evPath) {
+        foreach ($line in [IO.File]::ReadLines($evPath, $script:Utf8)) { if ($line -match '"type"\s*:\s*"(?:thread|turn)\.') { return $false } }
+    }
+    return $true
+}
+
+# -RunWorker: the detached runner. Starts codex, enforces the total cap (kills the process tree), writes exit.json.
+# A resume that fails to start is retried once as a fresh exec in the same worktree (AC36); the first try's files are
+# kept as resume-*. Writes nothing to stdout.
 function Invoke-Runner([string]$RunDir) {
     $info = @{ code = $null; timedOut = $false; startError = $null; runnerError = $null }
     try {
         $ctx = Read-JsonFile (Join-Path $RunDir 'context.json')
-        $psi = [Diagnostics.ProcessStartInfo]::new([string]$ctx.exe)
-        foreach ($a in @($ctx.argv)) { $psi.ArgumentList.Add([string]$a) }
-        $psi.WorkingDirectory = [string]$ctx.wt
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = $script:Utf8
-        $psi.StandardErrorEncoding = $script:Utf8
-        $psi.StandardInputEncoding = $script:Utf8
-        $envMap = Get-ChildEnv ([string]$ctx.tmpDir)
-        $psi.Environment.Clear()
-        foreach ($k in $envMap.Keys) { $psi.Environment[$k] = $envMap[$k] }
-        try { $p = [Diagnostics.Process]::Start($psi) }
-        catch { $info.startError = $_.Exception.Message; Save-ExitInfo $RunDir $info; return }
-        $events = [IO.StreamWriter]::new((Join-Path $RunDir 'events.jsonl'), $false, $script:Utf8)
-        $events.AutoFlush = $true
-        try {
-            $errTask = $p.StandardError.ReadToEndAsync()
-            try { $p.StandardInput.Write([string]$ctx.prompt); $p.StandardInput.Close() } catch { }
-            $deadline = [DateTime]::UtcNow.AddSeconds([double]$ctx.totalTimeoutSec)
-            $timedOut = $false
-            while (-not $timedOut) {
-                $t = $p.StandardOutput.ReadLineAsync()
-                while (-not $t.Wait(500)) { if ([DateTime]::UtcNow -ge $deadline) { $timedOut = $true; break } }
-                if ($timedOut) { break }
-                $line = $t.Result
-                if ($null -eq $line) { break }
-                $events.WriteLine($line)
+        $deadline = [DateTime]::UtcNow.AddSeconds([double]$ctx.totalTimeoutSec)
+        $once = Invoke-CodexOnce $ctx $RunDir @($ctx.argv) ([string]$ctx.prompt) $deadline
+        foreach ($k in @($once.Keys)) { $info[$k] = $once[$k] }
+        if ($ctx.resume -and $ctx.fallbackArgv -and (Test-ResumeFailed $RunDir $once)) {
+            $cause = Get-ErrorCause ([IO.File]::ReadAllText((Join-Path $RunDir 'stderr.txt'), $script:Utf8)) @()
+            foreach ($n in 'events.jsonl', 'stderr.txt', 'result.json') {
+                $src = Join-Path $RunDir $n
+                if (Test-Path -LiteralPath $src) { Move-Item -LiteralPath $src -Destination (Join-Path $RunDir "resume-$n") -Force }
             }
-            if (-not $timedOut) {
-                $left = [Math]::Max(1000, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-                if (-not $p.WaitForExit([int][Math]::Min($left, [int]::MaxValue))) { $timedOut = $true }
-            }
-            if ($timedOut) {
-                $info.timedOut = $true
-                try { $p.Kill($true) } catch { }
-                [void]$p.WaitForExit(15000)
-            }
-            else { $p.WaitForExit(); $info.code = $p.ExitCode }
-            $errText = if ($errTask.Wait(10000)) { $errTask.Result } else { '' }
-            [IO.File]::WriteAllText((Join-Path $RunDir 'stderr.txt'), $errText, $script:Utf8)
+            $resumeCode = $info.code
+            $once = Invoke-CodexOnce $ctx $RunDir @($ctx.fallbackArgv) ([string]$ctx.fallbackPrompt) $deadline
+            foreach ($k in @($once.Keys)) { $info[$k] = $once[$k] }
+            $info.resumeFailed = $true
+            $info.resumeCause = $(if ($cause) { $cause } else { "codex exec resume exited $resumeCode" })
         }
-        finally { $events.Dispose(); $p.Dispose() }
     }
     catch { $info.runnerError = $_.Exception.Message }
     Save-ExitInfo $RunDir $info
 }
-
 function Start-Runner([string]$RunDir) {
     $psi = [Diagnostics.ProcessStartInfo]::new($script:Pwsh)
     foreach ($a in @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-RunWorker', $RunDir)) { $psi.ArgumentList.Add($a) }
@@ -1026,6 +1066,26 @@ function Test-RunnerAlive([string]$RunDir) {
     $p = Get-Process -Id ([int]$l.runnerPid) -ErrorAction SilentlyContinue
     if (-not $p) { return $false }
     try { return ($p.StartTime.ToUniversalTime().ToString('o') -eq [string]$l.runnerStart) } catch { return $true }
+}
+
+# Summary and Changed of the newest envelope.txt under <main>/.workflow/evidence/<folder>/ whose Session: is $Session,
+# or $null. Context for the AC36 fallback when a session cannot be resumed.
+function Get-PreviousEnvelope([string]$Main, [string]$Folder, [string]$Session) {
+    $root = Join-Path $Main ".workflow/evidence/$Folder"
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return $null }
+    $rx = '(?m)^Session: ' + [regex]::Escape($Session) + '\s*$'
+    foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'envelope.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+        $text = [IO.File]::ReadAllText($f.FullName, $script:Utf8) -replace "`r`n", "`n"
+        if ($text -notmatch $rx) { continue }
+        $out = [Collections.Generic.List[string]]::new()
+        $m = [regex]::Match($text, '(?m)^Summary: (.*)$')
+        $out.Add('Summary: ' + $(if ($m.Success) { $m.Groups[1].Value } else { 'none' }))
+        $c = [regex]::Match($text, '(?m)^Changed:(?: (none))?\n?((?:- .*\n?)*)')
+        if (-not $c.Success -or $c.Groups[1].Success) { $out.Add('Changed: none') }
+        else { $out.Add('Changed:'); foreach ($l in ($c.Groups[2].Value -split "`n" | Where-Object { $_ })) { $out.Add($l) } }
+        return ($out -join "`n")
+    }
+    return $null
 }
 
 # Run ids whose codex process is still going: a pointer in <main>/.workflow/runs, no exit.json, a live runner.
@@ -1230,6 +1290,7 @@ function Get-RunEnvelope([string]$RunDir) {
 
     $ev = Read-Events $eventsPath
     if ($ev.Session -and $ev.Session -match '^[0-9A-Za-z-]{1,80}$') { $E.Session = $ev.Session }
+    if ($exitInfo.resumeFailed) { $E.NotVerified.Add("session not resumed ($(ConvertTo-OneLine $exitInfo.resumeCause 400)); ran as a fresh exec with the earlier envelope as context") }
     $stderrPath = Join-Path $RunDir 'stderr.txt'
     $stderrText = ''
     if (Test-Path -LiteralPath $stderrPath) {
@@ -1784,20 +1845,53 @@ function Invoke-BriefMode([int]$WaitSec) {
     if ($null -eq $beforeIgnored) { Stop-Internal "the ignored-file scan of $wt failed" $runDir }
 
 
-    # argv: codex exec [resume <id>] ... -   (the prompt goes on stdin)
+    # argv: `codex exec ... --cd <wt> ... -` or `codex exec resume <id> ... -` (resume takes no --cd and no --sandbox;
+    # the process runs in the worktree either way). The prompt goes on stdin.
     $schemaPath = [IO.Path]::GetFullPath((Join-Path $main '.claude/vendors/envelope.schema.json'))
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) { Stop-Internal "no envelope schema at $schemaPath" $runDir }
-    $argv = [Collections.Generic.List[string]]::new()
-    $argv.Add('exec')
-    if ($b.Resume) { $argv.Add('resume'); $argv.Add($b.Resume) }
-    foreach ($a in @('--json', '--cd', $wt, '-m', $model, '-c', "model_reasoning_effort=$effort", '--output-schema', $schemaPath, '-o', (Join-Path $runDir 'result.json'))) { $argv.Add($a) }
-    foreach ($a in @($codex.exec_args)) { $argv.Add([string]$a) }
-    if ($deny) { foreach ($a in $deny.ExecArgs) { $argv.Add($a) } }
-    else { $argv.Add('--sandbox'); $argv.Add($sandboxMode) }
     $mainLower = $main.ToLowerInvariant()
     if ($mainLower.Contains("'")) { Stop-Internal "the main checkout path holds a quote, which the inline trust table cannot carry: $main" $runDir }
-    foreach ($a in @($codex.hook_trust.args)) { $argv.Add(([string]$a).Replace('<main-lower>', $mainLower)) }
-    $argv.Add('-')
+    $newArgv = {
+        param([string]$ResumeId)
+        $l = [Collections.Generic.List[string]]::new()
+        $l.Add('exec')
+        if ($ResumeId) { $l.Add('resume'); $l.Add($ResumeId) }
+        $l.Add('--json')
+        if (-not $ResumeId) { $l.Add('--cd'); $l.Add($wt) }
+        foreach ($a in @('-m', $model, '-c', "model_reasoning_effort=$effort", '--output-schema', $schemaPath, '-o', (Join-Path $runDir 'result.json'))) { $l.Add($a) }
+        foreach ($a in @($codex.exec_args)) { $l.Add([string]$a) }
+        if ($deny) { foreach ($a in $deny.ExecArgs) { $l.Add($a) } }
+        else { $l.Add('-c'); $l.Add("sandbox_mode=`"$sandboxMode`"") }
+        foreach ($a in @($codex.hook_trust.args)) { $l.Add(([string]$a).Replace('<main-lower>', $mainLower)) }
+        $l.Add('-')
+        return , $l
+    }
+    $argv = & $newArgv $b.Resume
+    $fallbackArgv = $null; $fallbackPrompt = $null; $runPrompt = $prompt
+    if ($b.Resume) {
+        # Every option must be one `codex exec resume` (0.172) accepts; anything else fails closed before start.
+        $resumeFlags = @('--json', '-m', '-c', '--output-schema', '-o', '--ignore-user-config', '--disable', '--enable',
+            '--dangerously-bypass-hook-trust', '--ephemeral', '--skip-git-repo-check', '--ignore-rules')
+        $badFlags = @(for ($i = 3; $i -lt $argv.Count - 1; $i++) {
+                $x = [string]$argv[$i]
+                if ($x.StartsWith('-') -and $resumeFlags -cnotcontains $x) { $x }
+                if ($x -in '-m', '-c', '--output-schema', '-o', '--disable', '--enable') { $i++ }
+            })
+        if ($badFlags.Count) {
+            $E.Summary = 'codex not started: a flag codex exec resume does not take'
+            foreach ($x in $badFlags) { $E.Refused.Add("resume argv: $x is not accepted by codex exec resume (vendors.json exec_args, read_deny or hook_trust args)") }
+            $E.Attempts = & $notCounted 'resume argv'
+            $E.Next = 'fix vendors.json, then dispatch again'
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Final $E 0 $runDir
+        }
+        $runPrompt = "Your working copy is now $wt; earlier paths are stale. Read, write and run only there.`n`n" + $prompt
+        $earlier = Get-PreviousEnvelope $main $b.Folder $b.Resume
+        $ctxText = if ($earlier) { $earlier } else { '(the earlier envelope was not found in the run folders; rely on the brief)' }
+        if (@(Find-Secrets $ctxText).Count) { $ctxText = '(the earlier envelope is withheld: it held a secret)' }
+        $fallbackArgv = & $newArgv $null
+        $fallbackPrompt = $prompt + "`n## Earlier run (session $($b.Resume) could not be resumed)`nBuild on what it left in this worktree; its envelope said:`n" + $ctxText + "`n"
+    }
 
     $total = [double]$codex.total_timeout_min
     if ($total -le 0) { $total = 60 }
@@ -1805,7 +1899,8 @@ function Invoke-BriefMode([int]$WaitSec) {
         version = 1; runId = $runId; main = $main; wt = $wt; runDir = $runDir; base = $baseSha; role = $b.Role
         folder = $b.Folder; attempt = $b.Attempt; budget = $b.Budget; step = $b.Step; chain = $chainName
         scope = @($b.Scope); testArgv = $(if ($b.TestArgv) { @($b.TestArgv) } else { $null }); testExe = $testExe
-        model = $model; effort = $effort; sandbox = $sandboxMode; exe = $exe.Path; argv = @($argv); prompt = $prompt
+        model = $model; effort = $effort; sandbox = $sandboxMode; exe = $exe.Path; argv = @($argv); prompt = $runPrompt
+        fallbackArgv = $(if ($fallbackArgv) { , @($fallbackArgv) } else { $null }); fallbackPrompt = $fallbackPrompt
         tmpDir = $tmpDir; totalTimeoutSec = [Math]::Round($total * 60, 1); before = $before; beforeIgnored = @($beforeIgnored)
         denyProfile = $(if ($deny) { $deny.Profile } else { $null }); denyPaths = @(if ($deny) { $deny.Paths })
         denySandboxArgs = @(if ($deny) { $deny.SandboxArgs }); backendArgs = @($backendArgs); canary = $canaryNote

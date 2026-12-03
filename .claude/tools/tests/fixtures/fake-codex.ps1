@@ -20,6 +20,9 @@ Environment:
                        startfail (the 2026-12-02 unelevated-sandbox stderr, no events, empty -o, exit 1) |
                        startfail-other (an unclassified thread/start error, same shape)
   FAKE_CODEX_SANDBOX   leak (sandbox ignores the deny) | nomxc (sandbox fails when asked for windows.sandbox="mxc")
+  FAKE_CODEX_RESUME    notfound -> `exec resume` fails before any event (no rollout for the id), exit 1
+`exec resume` rejects --cd and --sandbox exactly like codex 0.172 (exit 2, "error: unexpected argument '--cd' found").
+Each record also gets <nnn>-<kind>.cwd: the working folder the call ran in.
   FAKE_CODEX_FILES     path to a JSON array of {path, text} (or {path, delete: true}), applied under --cd
   FAKE_CODEX_ENVELOPE  path to the JSON text the worker returns (ok mode); default: a Done envelope with no changes
   FAKE_CODEX_THREAD    thread id for thread.started (default: a new GUID)
@@ -43,6 +46,7 @@ function Save-Record([string]$Kind, $Stdin) {
     [IO.File]::WriteAllText("$base.argv.json", (ConvertTo-Json -InputObject @($argv) -Compress), $utf8)
     if ($null -ne $Stdin) { [IO.File]::WriteAllText("$base.stdin.txt", [string]$Stdin, $utf8) }
     [IO.File]::WriteAllText("$base.pid", [string]$PID, $utf8)
+    [IO.File]::WriteAllText("$base.cwd", (Get-Location).ProviderPath, $utf8)
 }
 
 function Write-Event($Obj) {
@@ -93,9 +97,26 @@ if ($verb -eq 'sandbox') {
 
 if ($verb -ne 'exec') { [Console]::Error.WriteLine("fake codex: unknown command '$verb'"); exit 2 }
 
+$isResume = $argv.Count -gt 1 -and $argv[1] -ceq 'resume'
+if ($isResume) {
+    foreach ($bad in '--cd', '--sandbox', '-C', '-s') {
+        if ($argv -ccontains $bad) {
+            Save-Record 'exec' $null
+            [Console]::Error.WriteLine("error: unexpected argument '$bad' found")
+            [Console]::Error.WriteLine('')
+            [Console]::Error.WriteLine('Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]')
+            exit 2
+        }
+    }
+}
 $prompt = [Console]::In.ReadToEnd()
 Save-Record 'exec' $prompt
+if ($isResume -and $env:FAKE_CODEX_RESUME -eq 'notfound') {
+    [Console]::Error.WriteLine("Error: thread/resume: no rollout found for thread id $($argv[2])")
+    exit 1
+}
 $cd = Get-OptionValue '--cd'
+if (-not $cd) { $cd = (Get-Location).ProviderPath }
 $out = Get-OptionValue '-o'
 $model = Get-OptionValue '-m'
 $thread = if ($env:FAKE_CODEX_THREAD) { $env:FAKE_CODEX_THREAD } else { [guid]::NewGuid().ToString() }

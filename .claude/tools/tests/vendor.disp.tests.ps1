@@ -144,6 +144,7 @@ function Get-DispRecords([string]$Dir, [string]$Kind) {
                 Argv  = @(Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json)
                 Stdin = $(if (Test-Path -LiteralPath $stdin) { [IO.File]::ReadAllText($stdin, $dispUtf8) } else { $null })
                 Pid   = [int](Get-Content -Raw -LiteralPath ($_.FullName -replace '\.argv\.json$', '.pid'))
+                Cwd   = [string](Get-Content -Raw -LiteralPath ($_.FullName -replace '\.argv\.json$', '.cwd') -ErrorAction SilentlyContinue)
             }
         })
 }
@@ -398,8 +399,36 @@ Check 'VS-DISP-RESUME same exec_args flags' (Test-DispSubsequence $a @($realCfg.
 Check 'VS-DISP-RESUME --ignore-user-config' ($a -ccontains '--ignore-user-config') $true
 Check 'VS-DISP-RESUME -c windows.sandbox="mxc"' (Test-DispSubsequence $a @('-c', 'windows.sandbox="mxc"')) $true
 Check 'VS-DISP-RESUME deny profile and trust' ((Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) -and ($a -ccontains '--dangerously-bypass-hook-trust')) $true
-Check 'VS-DISP-RESUME --cd the new worktree' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '--cd')) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-RESUME no --cd (exec resume has none)' ($a -ccontains '--cd') $false
+Check 'VS-DISP-RESUME no --sandbox (exec resume has none)' ($a -ccontains '--sandbox') $false
+Check 'VS-DISP-RESUME runs in the new worktree (working folder)' ($ex.Count -eq 1 -and [IO.Path]::GetFullPath($ex[0].Cwd.Trim()) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-RESUME -m, effort, --json, -o, --output-schema kept' (($a -ccontains '--json') -and (Get-DispArgAfter $a '-m') -eq 'gpt-6.2-sol' -and (Test-DispSubsequence $a @('-c', 'model_reasoning_effort=medium')) -and [bool](Get-DispArgAfter $a '-o') -and [bool](Get-DispArgAfter $a '--output-schema')) $true
+Check 'VS-DISP-RESUME prompt - last' ([string]$a[-1]) '-'
+$stdin = if ($ex.Count) { [string]$ex[0].Stdin } else { '' }
+Check 'VS-DISP-RESUME prompt leads with the new worktree path' ($stdin.StartsWith("Your working copy is now $([IO.Path]::GetFullPath($wt.Path)); earlier paths are stale.")) $true
 Check 'VS-DISP-RESUME Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RESUME no fallback note' ($r.Text.Contains('session not resumed')) $false
+
+# ---- VS-DISP-RESUME-FALLBACK (AC36): resume fails before any event -> one fresh exec with the earlier envelope -----
+$wt = New-DispWt $std 'fb-first'
+$fsid = [guid]::NewGuid().ToString()
+$r0 = Invoke-DispRun $std $wt $null $null @{
+    FAKE_CODEX_THREAD = $fsid
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ summary = 'FIRST-PASS-SUMMARY'; changed = @(@{ path = 'src/Core.cs'; what = 'first pass' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int F; }`n" }))
+}
+Check 'VS-DISP-RESUME-FALLBACK first run Done (session recorded)' "$(Get-DispField $r0.Text 'Status')|$(Get-DispField $r0.Text 'Session')" "Done|$fsid"
+$wt = New-DispWt $std 'fb-resume'
+$rec = New-DispRec 'fb'
+$r = Invoke-DispRun $std $wt @{ 'Resume-session' = $fsid; 'Attempt' = '2/4' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_RESUME = 'notfound' }
+$ex = @(Get-DispRecords $rec 'exec')
+Check 'VS-DISP-RESUME-FALLBACK resume tried once, then one fresh exec' (@($ex | ForEach-Object { if ([string]$_.Argv[1] -ceq 'resume') { 'resume' } else { 'exec' } }) -join ',') 'resume,exec'
+$fresh = if ($ex.Count -eq 2) { $ex[1] } else { $null }
+Check 'VS-DISP-RESUME-FALLBACK fresh exec in the same worktree (--cd)' ($fresh -and [IO.Path]::GetFullPath((Get-DispArgAfter $fresh.Argv '--cd')) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-RESUME-FALLBACK fresh prompt carries the earlier Summary and Changed' ($fresh -and $fresh.Stdin.Contains('could not be resumed') -and $fresh.Stdin.Contains('Summary: FIRST-PASS-SUMMARY') -and $fresh.Stdin.Contains('- src/Core.cs: first pass')) $true
+Check 'VS-DISP-RESUME-FALLBACK Status: Done' (Get-DispField $r.Text 'Status') 'Done'
+Check 'VS-DISP-RESUME-FALLBACK Not verified: session not resumed (<cause>)' ($r.Text -match ('Not verified: session not resumed \(Error: thread/resume: no rollout found for thread id ' + [regex]::Escape($fsid) + '\)')) $true
+Check 'VS-DISP-RESUME-FALLBACK the resume try is kept as resume-stderr.txt' (Test-Path -LiteralPath (Join-Path (Get-DispRunDir $r.Text) 'resume-stderr.txt')) $true
 
 # ---- VS-DISP-HOOKTRUST (D-015): stale generated hooks -> no start ----------------------------------------------
 $wt = New-DispWt $std 'hooktrust'
@@ -543,7 +572,7 @@ $rec = New-DispRec 'ro'
 $r = Invoke-DispRun $ro $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 $ex = @(Get-DispRecords $rec 'exec')
 $a = @(if ($ex.Count) { $ex[0].Argv })
-Check 'VS-DISP-READONLY no deny entry: --sandbox read-only' ((Test-DispSubsequence $a @('--sandbox', 'read-only')) -and -not @($a | Where-Object { ([string]$_).StartsWith('permissions.') }).Count) $true
+Check 'VS-DISP-READONLY no deny entry: -c sandbox_mode="read-only", no --sandbox' ((Test-DispSubsequence $a @('-c', 'sandbox_mode="read-only"')) -and -not ($a -ccontains '--sandbox') -and -not @($a | Where-Object { ([string]$_).StartsWith('permissions.') }).Count) $true
 Write-DispFile $ro.Main 'Library/ArtifactDB' "cache`n"
 $wt = New-DispWt $ro 'ro-cache'
 $r = Invoke-DispRun $ro $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
