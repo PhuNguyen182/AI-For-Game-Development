@@ -109,7 +109,9 @@ argument-hint: "<the request, in the main GD's words>"
   - **Staging:** stage only this feature's paths; another session's files stay out.
   - **Push:** never push.
   - **Next agent:** then `next step:` the next agent.
-- **Log:** each return's `log` row: `agent`, `lane`, `changed`, `verified`, `attempts` (`n/N`), `limitations` with any `Needs main GD` (tell the main GD at once).
+- **Log:** each return's `log` row: `agent`, `vendor`, `lane`, `changed`, `verified`, `attempts` (`n/N`), `limitations` with any `Needs main GD` (tell the main GD at once).
+  - **Vendor:** `<vendor>:<model>/<effort>`, default `claude`.
+  - **Quota switch:** a vendor `Blocked` (exhausted, off, unavailable) gets its own row with `attempts` `0 (quota)` (`routing.md` → Stop rule).
 - **Session:** refresh `session` at every `cp` or `log` write.
 - **Worktree step (serial):** an implementer routed to `external-worker`, or a Claude implementer in a worktree (`routing.md` → Dispatch).
   - **Create:** `lane-worktree.ps1 -New -Base feature/<slug>` → `worktrees`.
