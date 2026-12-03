@@ -387,13 +387,16 @@ Check 'VS-DISP-STARTFAIL other cause: Summary names the stderr cause' (Get-DispF
 Check 'VS-DISP-STARTFAIL other cause: Attempts from the brief' (Get-DispField $r.Text 'Attempts') '1/4'
 Check 'VS-DISP-STARTFAIL other cause: empty result.json named' ($r.Text -match 'envelope: result\.json is empty') $true
 
-# ---- VS-DISP-RESUME (AC36) -------------------------------------------------------------------------------------
+# ---- VS-DISP-RESUME (AC36, D-023): a session is resumed only in the worktree it was created in ------------------
 $wt = New-DispWt $std 'resume'
-$rec = New-DispRec 'resume'
 $sid = [guid]::NewGuid().ToString()
+$r0 = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_THREAD = $sid }
+Check 'VS-DISP-RESUME first run in W records the session' "$(Get-DispField $r0.Text 'Status')|$(Get-DispField $r0.Text 'Session')" "Done|$sid"
+$rec = New-DispRec 'resume'
 $r = Invoke-DispRun $std $wt @{ 'Resume-session' = $sid; 'Attempt' = '2/4' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_THREAD = $sid }
 $ex = @(Get-DispRecords $rec 'exec')
 $a = @(if ($ex.Count) { $ex[0].Argv })
+Check 'VS-DISP-RESUME same worktree: one codex call' $ex.Count 1
 Check 'VS-DISP-RESUME argv starts exec resume <id>' ((@($a | Select-Object -First 3)) -join ' ') "exec resume $sid"
 Check 'VS-DISP-RESUME same exec_args flags' (Test-DispSubsequence $a @($realCfg.vendors.codex.exec_args)) $true
 Check 'VS-DISP-RESUME --ignore-user-config' ($a -ccontains '--ignore-user-config') $true
@@ -401,16 +404,15 @@ Check 'VS-DISP-RESUME -c windows.sandbox="mxc"' (Test-DispSubsequence $a @('-c',
 Check 'VS-DISP-RESUME deny profile and trust' ((Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) -and ($a -ccontains '--dangerously-bypass-hook-trust')) $true
 Check 'VS-DISP-RESUME no --cd (exec resume has none)' ($a -ccontains '--cd') $false
 Check 'VS-DISP-RESUME no --sandbox (exec resume has none)' ($a -ccontains '--sandbox') $false
-Check 'VS-DISP-RESUME runs in the new worktree (working folder)' ($ex.Count -eq 1 -and [IO.Path]::GetFullPath($ex[0].Cwd.Trim()) -eq [IO.Path]::GetFullPath($wt.Path)) $true
+Check 'VS-DISP-RESUME runs in its worktree (working folder)' ($ex.Count -eq 1 -and [IO.Path]::GetFullPath($ex[0].Cwd.Trim()) -eq [IO.Path]::GetFullPath($wt.Path)) $true
 Check 'VS-DISP-RESUME -m, effort, --json, -o, --output-schema kept' (($a -ccontains '--json') -and (Get-DispArgAfter $a '-m') -eq 'gpt-6.2-sol' -and (Test-DispSubsequence $a @('-c', 'model_reasoning_effort=medium')) -and [bool](Get-DispArgAfter $a '-o') -and [bool](Get-DispArgAfter $a '--output-schema')) $true
 Check 'VS-DISP-RESUME prompt - last' ([string]$a[-1]) '-'
-$stdin = if ($ex.Count) { [string]$ex[0].Stdin } else { '' }
-Check 'VS-DISP-RESUME prompt leads with the new worktree path' ($stdin.StartsWith("Your working copy is now $([IO.Path]::GetFullPath($wt.Path)); earlier paths are stale.")) $true
+Check 'VS-DISP-RESUME no stale-path preamble' (([string]$ex[0].Stdin).Contains('earlier paths are stale')) $false
 Check 'VS-DISP-RESUME Status: Done' (Get-DispField $r.Text 'Status') 'Done'
-Check 'VS-DISP-RESUME no fallback note' ($r.Text.Contains('session not resumed')) $false
+Check 'VS-DISP-RESUME no not-resumed note' ($r.Text.Contains('session not resumed')) $false
 
-# ---- VS-DISP-RESUME-FALLBACK (AC36): resume fails before any event -> one fresh exec with the earlier envelope -----
-$wt = New-DispWt $std 'fb-first'
+# ---- VS-DISP-RESUME-FALLBACK (AC36): same worktree, resume fails before any event -> one fresh exec ----------------
+$wt = New-DispWt $std 'fb'
 $fsid = [guid]::NewGuid().ToString()
 $r0 = Invoke-DispRun $std $wt $null $null @{
     FAKE_CODEX_THREAD = $fsid
@@ -418,7 +420,6 @@ $r0 = Invoke-DispRun $std $wt $null $null @{
     FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int F; }`n" }))
 }
 Check 'VS-DISP-RESUME-FALLBACK first run Done (session recorded)' "$(Get-DispField $r0.Text 'Status')|$(Get-DispField $r0.Text 'Session')" "Done|$fsid"
-$wt = New-DispWt $std 'fb-resume'
 $rec = New-DispRec 'fb'
 $r = Invoke-DispRun $std $wt @{ 'Resume-session' = $fsid; 'Attempt' = '2/4' } $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_RESUME = 'notfound' }
 $ex = @(Get-DispRecords $rec 'exec')
@@ -430,6 +431,33 @@ Check 'VS-DISP-RESUME-FALLBACK Status: Done' (Get-DispField $r.Text 'Status') 'D
 Check 'VS-DISP-RESUME-FALLBACK Not verified: session not resumed (<cause>)' ($r.Text -match ('Not verified: session not resumed \(Error: thread/resume: no rollout found for thread id ' + [regex]::Escape($fsid) + '\)')) $true
 Check 'VS-DISP-RESUME-FALLBACK the resume try is kept as resume-stderr.txt' (Test-Path -LiteralPath (Join-Path (Get-DispRunDir $r.Text) 'resume-stderr.txt')) $true
 
+# ---- VS-DISP-RESUME-MOVED (AC36, D-023): another worktree, or an unknown session -> no resume, one fresh exec ------
+$w1 = New-DispWt $std 'moved-1'
+$msid = [guid]::NewGuid().ToString()
+$r0 = Invoke-DispRun $std $w1 $null $null @{
+    FAKE_CODEX_THREAD = $msid
+    FAKE_CODEX_ENVELOPE = (New-DispEnvelope @{ summary = 'MOVED-FIRST-SUMMARY'; changed = @(@{ path = 'src/Core.cs'; what = 'moved first pass' }) })
+    FAKE_CODEX_FILES = (& $fileJson @(@{ path = 'src/Core.cs'; text = "class Core { int M; }`n" }))
+}
+Check 'VS-DISP-RESUME-MOVED first run in W1 Done' (Get-DispField $r0.Text 'Status') 'Done'
+foreach ($c in @(@{ Name = 'moved'; Sid = $msid; Cause = 'worktree changed: a resumed Codex session keeps its original write root' },
+        @{ Name = 'unknown'; Sid = [guid]::NewGuid().ToString(); Cause = 'worktree changed: the session''s worktree is unknown' })) {
+    $w2 = New-DispWt $std "moved-2-$($c.Name)"
+    $rec = New-DispRec "moved-$($c.Name)"
+    $r = Invoke-DispRun $std $w2 @{ 'Resume-session' = $c.Sid; 'Attempt' = '2/4' } $null @{ FAKE_CODEX_RECORD = $rec }
+    $ex = @(Get-DispRecords $rec 'exec')
+    $a = @(if ($ex.Count) { $ex[0].Argv })
+    $stdin = if ($ex.Count) { [string]$ex[0].Stdin } else { '' }
+    Check "VS-DISP-RESUME-MOVED-$($c.Name) exactly one codex call, not resume" "$($ex.Count)|$([string]$a[1])" '1|--json'
+    Check "VS-DISP-RESUME-MOVED-$($c.Name) --cd = the brief's worktree" ([bool](Get-DispArgAfter $a '--cd') -and [IO.Path]::GetFullPath((Get-DispArgAfter $a '--cd')) -eq [IO.Path]::GetFullPath($w2.Path)) $true
+    Check "VS-DISP-RESUME-MOVED-$($c.Name) envelope: Not verified: session not resumed (worktree changed ...)" ($r.Text.Contains("session not resumed ($($c.Cause)")) $true
+    Check "VS-DISP-RESUME-MOVED-$($c.Name) Status: Done" (Get-DispField $r.Text 'Status') 'Done'
+    if ($c.Name -eq 'moved') {
+        Check 'VS-DISP-RESUME-MOVED-moved stdin holds the earlier Summary and Changed' ($stdin.Contains('Summary: MOVED-FIRST-SUMMARY') -and $stdin.Contains('- src/Core.cs: moved first pass')) $true
+        Check 'VS-DISP-RESUME-MOVED-moved stdin says the earlier work is in the Base commit' ($stdin.Contains("Its work is already in this worktree's Base commit")) $true
+    }
+    else { Check 'VS-DISP-RESUME-MOVED-unknown stdin says the earlier envelope was not found' ($stdin.Contains('the earlier envelope was not found')) $true }
+}
 # ---- VS-DISP-HOOKTRUST (D-015): stale generated hooks -> no start ----------------------------------------------
 $wt = New-DispWt $std 'hooktrust'
 $rec = New-DispRec 'hooktrust'

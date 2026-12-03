@@ -10,11 +10,15 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
       Risk flag:, Step:, Files-in-scope:; optional Test-command: (JSON argv), Resume-session:, Partial state from <v>:,
       Downgrade-approved: D-###. Pre-checks, then starts `codex exec` in the worktree through a detached runner and
       waits up to -MaxWaitSec. Prints the envelope (exit 0), or `Running: <runId>` (exit 3) while the run goes on.
-      Resume-session: <id> -> `codex exec resume <id> ... -`: no --cd and no --sandbox (resume takes neither); the
-      process runs in the worktree and the prompt leads with its path; read-only roles pass -c sandbox_mode="read-only".
-      A resume that fails before any thread or turn event (or with a session-not-found error) runs once as a fresh
-      `codex exec` in the same worktree, with the earlier envelope's Summary and Changed (AC36), and the envelope adds
-      `Not verified: session not resumed (<cause>)`. Not an extra attempt.
+      Resume-session: <id> (AC36, D-023). A resumed Codex session keeps its original write root, so the session is
+      resumed only when the brief's Worktree: is the worktree it was created in (the `wt` in the context.json beside
+      the envelope.txt whose Session: is <id>): `codex exec resume <id> ... -`, no --cd and no --sandbox (resume takes
+      neither), the process running in the worktree; read-only roles pass -c sandbox_mode="read-only". In any other
+      worktree, or when the origin is unknown, no resume starts: a fresh `codex exec --cd <wt>` runs with the earlier
+      envelope's Summary and Changed in the prompt, and the envelope adds `Not verified: session not resumed
+      (worktree changed: ...)`. A same-worktree resume that fails before any thread or turn event (or with a
+      session-not-found error) runs once as that fresh exec, adding `Not verified: session not resumed (<cause>)`.
+      Neither is an extra attempt.
   -Attach <runId> [-MaxWaitSec 540]
       Waits for a detached run and prints its envelope (exit 0), or `Running: <runId>` again (exit 3).
   -SetStatus <vendor>=<state> [-ResetAt <iso>]
@@ -1025,7 +1029,7 @@ function Invoke-Runner([string]$RunDir) {
         $deadline = [DateTime]::UtcNow.AddSeconds([double]$ctx.totalTimeoutSec)
         $once = Invoke-CodexOnce $ctx $RunDir @($ctx.argv) ([string]$ctx.prompt) $deadline
         foreach ($k in @($once.Keys)) { $info[$k] = $once[$k] }
-        if ($ctx.resume -and $ctx.fallbackArgv -and (Test-ResumeFailed $RunDir $once)) {
+        if ($ctx.fallbackArgv -and (Test-ResumeFailed $RunDir $once)) {
             $cause = Get-ErrorCause ([IO.File]::ReadAllText((Join-Path $RunDir 'stderr.txt'), $script:Utf8)) @()
             foreach ($n in 'events.jsonl', 'stderr.txt', 'result.json') {
                 $src = Join-Path $RunDir $n
@@ -1068,8 +1072,9 @@ function Test-RunnerAlive([string]$RunDir) {
     try { return ($p.StartTime.ToUniversalTime().ToString('o') -eq [string]$l.runnerStart) } catch { return $true }
 }
 
-# Summary and Changed of the newest envelope.txt under <main>/.workflow/evidence/<folder>/ whose Session: is $Session,
-# or $null. Context for the AC36 fallback when a session cannot be resumed.
+# The newest envelope.txt under <main>/.workflow/evidence/<folder>/ whose Session: is $Session, as { Text (its Summary
+# and Changed); RunDir; Wt (the worktree in the context.json beside it, or $null) }, or $null. AC36 uses Wt to decide
+# whether the session can be resumed and Text as the earlier work when it cannot.
 function Get-PreviousEnvelope([string]$Main, [string]$Folder, [string]$Session) {
     $root = Join-Path $Main ".workflow/evidence/$Folder"
     if (-not (Test-Path -LiteralPath $root -PathType Container)) { return $null }
@@ -1083,7 +1088,13 @@ function Get-PreviousEnvelope([string]$Main, [string]$Folder, [string]$Session) 
         $c = [regex]::Match($text, '(?m)^Changed:(?: (none))?\n?((?:- .*\n?)*)')
         if (-not $c.Success -or $c.Groups[1].Success) { $out.Add('Changed: none') }
         else { $out.Add('Changed:'); foreach ($l in ($c.Groups[2].Value -split "`n" | Where-Object { $_ })) { $out.Add($l) } }
-        return ($out -join "`n")
+        $origin = $null
+        try {
+            $pc = Read-JsonFile (Join-Path $f.DirectoryName 'context.json')
+            if ($pc -and $pc.wt) { $origin = ([IO.Path]::GetFullPath([string]$pc.wt)).TrimEnd('\', '/') }
+        }
+        catch { $origin = $null }
+        return @{ Text = ($out -join "`n"); RunDir = $f.DirectoryName; Wt = $origin }
     }
     return $null
 }
@@ -1290,6 +1301,7 @@ function Get-RunEnvelope([string]$RunDir) {
 
     $ev = Read-Events $eventsPath
     if ($ev.Session -and $ev.Session -match '^[0-9A-Za-z-]{1,80}$') { $E.Session = $ev.Session }
+    if ($ctx.resumeSkipped) { $E.NotVerified.Add("session not resumed ($($ctx.resumeSkipped))") }
     if ($exitInfo.resumeFailed) { $E.NotVerified.Add("session not resumed ($(ConvertTo-OneLine $exitInfo.resumeCause 400)); ran as a fresh exec with the earlier envelope as context") }
     $stderrPath = Join-Path $RunDir 'stderr.txt'
     $stderrText = ''
@@ -1866,9 +1878,29 @@ function Invoke-BriefMode([int]$WaitSec) {
         $l.Add('-')
         return , $l
     }
-    $argv = & $newArgv $b.Resume
-    $fallbackArgv = $null; $fallbackPrompt = $null; $runPrompt = $prompt
+    $fallbackArgv = $null; $fallbackPrompt = $null; $runPrompt = $prompt; $resumeSkipped = $null
+    $resumeId = $b.Resume
+    $earlier = $null; $ctxText = $null
     if ($b.Resume) {
+        # AC36, D-023: a resumed session keeps its original write root, so resume only in the session's own worktree.
+        $earlier = Get-PreviousEnvelope $main $b.Folder $b.Resume
+        $ctxText = if ($earlier) { $earlier.Text } else { '(the earlier envelope was not found in the run folders; rely on the brief)' }
+        if (@(Find-Secrets $ctxText).Count) { $ctxText = '(the earlier envelope is withheld: it held a secret)' }
+        $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+        $wtFull = ([IO.Path]::GetFullPath($wt)).TrimEnd('\', '/')
+        if (-not $earlier -or -not $earlier.Wt) {
+            $resumeSkipped = 'worktree changed: the session''s worktree is unknown; a resumed Codex session keeps its original write root'
+        }
+        elseif (-not [string]::Equals($earlier.Wt, $wtFull, $cmp)) {
+            $resumeSkipped = 'worktree changed: a resumed Codex session keeps its original write root'
+        }
+        if ($resumeSkipped) {
+            $resumeId = $null
+            $runPrompt = $prompt + "`n## Earlier run (session $($b.Resume), not resumed: a new worktree)`nIts work is already in this worktree's Base commit; build on it. Its envelope said:`n" + $ctxText + "`n"
+        }
+    }
+    $argv = & $newArgv $resumeId
+    if ($resumeId) {
         # Every option must be one `codex exec resume` (0.172) accepts; anything else fails closed before start.
         $resumeFlags = @('--json', '-m', '-c', '--output-schema', '-o', '--ignore-user-config', '--disable', '--enable',
             '--dangerously-bypass-hook-trust', '--ephemeral', '--skip-git-repo-check', '--ignore-rules')
@@ -1885,10 +1917,6 @@ function Invoke-BriefMode([int]$WaitSec) {
             Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
             Write-Final $E 0 $runDir
         }
-        $runPrompt = "Your working copy is now $wt; earlier paths are stale. Read, write and run only there.`n`n" + $prompt
-        $earlier = Get-PreviousEnvelope $main $b.Folder $b.Resume
-        $ctxText = if ($earlier) { $earlier } else { '(the earlier envelope was not found in the run folders; rely on the brief)' }
-        if (@(Find-Secrets $ctxText).Count) { $ctxText = '(the earlier envelope is withheld: it held a secret)' }
         $fallbackArgv = & $newArgv $null
         $fallbackPrompt = $prompt + "`n## Earlier run (session $($b.Resume) could not be resumed)`nBuild on what it left in this worktree; its envelope said:`n" + $ctxText + "`n"
     }
@@ -1900,7 +1928,7 @@ function Invoke-BriefMode([int]$WaitSec) {
         folder = $b.Folder; attempt = $b.Attempt; budget = $b.Budget; step = $b.Step; chain = $chainName
         scope = @($b.Scope); testArgv = $(if ($b.TestArgv) { @($b.TestArgv) } else { $null }); testExe = $testExe
         model = $model; effort = $effort; sandbox = $sandboxMode; exe = $exe.Path; argv = @($argv); prompt = $runPrompt
-        fallbackArgv = $(if ($fallbackArgv) { , @($fallbackArgv) } else { $null }); fallbackPrompt = $fallbackPrompt
+        fallbackArgv = $(if ($fallbackArgv) { , @($fallbackArgv) } else { $null }); fallbackPrompt = $fallbackPrompt; resumeSkipped = $resumeSkipped
         tmpDir = $tmpDir; totalTimeoutSec = [Math]::Round($total * 60, 1); before = $before; beforeIgnored = @($beforeIgnored)
         denyProfile = $(if ($deny) { $deny.Profile } else { $null }); denyPaths = @(if ($deny) { $deny.Paths })
         denySandboxArgs = @(if ($deny) { $deny.SandboxArgs }); backendArgs = @($backendArgs); canary = $canaryNote
