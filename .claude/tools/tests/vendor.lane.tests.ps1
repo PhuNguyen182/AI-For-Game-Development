@@ -144,6 +144,20 @@ Check 'VS-LANE-APPLY-SECRET exit 3' $r.Code 3
 Check 'VS-LANE-APPLY-SECRET names the file and kind' ($r.Text -match 'Refused: secret in config\.txt: AWS access key') $true
 Check 'VS-LANE-APPLY-SECRET never echoes the key' ($r.Text.Contains($fakeKey)) $false
 Check 'VS-LANE-APPLY-SECRET nothing applied' (Get-LaneGit $fx.Main @('status', '--porcelain', '--untracked-files=all')) ''
+# The hooks exempt their own scripts from the scan; worktree output gets no exemption (review S2).
+$fx = New-LaneFixture 'secret-hook'
+$w = New-LaneWorktree $fx 'kh'
+Write-LaneFile $w.Path '.claude/hooks/x.ps1' "`$k = '$fakeKey'`n"
+$r = Invoke-LaneTool @('-Apply', '-Worktree', $w.Path, '-Base', $w.Sha)
+Check 'VS-LANE-APPLY-SECRET-hook a key in a new .claude/hooks/x.ps1: exit 3' $r.Code 3
+Check 'VS-LANE-APPLY-SECRET-hook names the hook script' ($r.Text -match 'Refused: secret in \.claude/hooks/x\.ps1: AWS access key') $true
+Check 'VS-LANE-APPLY-SECRET-hook never echoes the key' ($r.Text.Contains($fakeKey)) $false
+Check 'VS-LANE-APPLY-SECRET-hook nothing applied' (Get-LaneGit $fx.Main @('status', '--porcelain', '--untracked-files=all')) ''
+$fx = New-LaneFixture 'secret-hooktests'
+$w = New-LaneWorktree $fx 'kt'
+Write-LaneFile $w.Path '.claude/hooks/tests/run.ps1' "`$k = '$fakeKey'`n"
+$r = Invoke-LaneTool @('-Apply', '-Worktree', $w.Path, '-Base', $w.Sha)
+Check 'VS-LANE-APPLY-SECRET-hook ... and in the hook tests file: exit 3' $r.Code 3
 $fx = New-LaneFixture 'forbidden'
 $w = New-LaneWorktree $fx 'f'
 Write-LaneFile $w.Path 'cfg/.env' "MODE=dev`n"

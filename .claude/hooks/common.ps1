@@ -17,8 +17,14 @@ try {
 # the pattern list, the hook tests and the scan skill's docs. A same-named folder deeper in the tree is scanned.
 $script:SecretScanExempt = '(?i)^\.claude/(?:hooks/(?:[^/]+\.ps1|secret-patterns\.txt|tests/run\.ps1)|skills/secret-and-supply-chain-scan/(?:[^/]+/)*[^/]+\.md)$'
 
-# True when $Path (absolute, or relative to $Root) is one of the exempt files above.
-function Test-SecretScanExempt([string]$Path, [string]$Root) {
+# Worker output (another vendor's agent) gets no exemption: a worker can write any of those files, so an exempt path would
+# let its key pass every scan. Off with -NoExempt (the dispatcher post-check, lane-worktree.ps1 -Apply), or for a whole
+# process with FRAMEWORK_SECRET_SCAN_NO_EXEMPT=1, which vendor-hook.ps1 sets for its gates. Setting it only scans more.
+function Test-SecretScanNoExempt { return [string]$env:FRAMEWORK_SECRET_SCAN_NO_EXEMPT -eq '1' }
+
+# True when $Path (absolute, or relative to $Root) is one of the exempt files above and no-exemption mode is off.
+function Test-SecretScanExempt([string]$Path, [string]$Root, [switch]$NoExempt) {
+    if ($NoExempt -or (Test-SecretScanNoExempt)) { return $false }
     $rel = $Path -replace '\\', '/'
     if ($Root) {
         $r = (([IO.Path]::GetFullPath($Root)) -replace '\\', '/').TrimEnd('/') + '/'
@@ -225,7 +231,8 @@ function ConvertFrom-ApplyPatch([string]$Patch) {
 
 # The hook input in the Claude shape. Claude input is returned unchanged (the same object). Codex input: apply_patch becomes
 # Write (an added file: file_path, content) or Edit (an updated one: file_path, new_string); a patch over several files becomes
-# one Write of every added line outside the secret-scan exempt files, named "apply_patch: <paths>". Bash and the other shell
+# one Write of every added line of every file, named "apply_patch: <paths>" (Codex input is worker output: no file is exempt
+# from the secret scan, see Test-SecretScanNoExempt). Bash and the other shell
 # tools become Bash with tool_input.command a string (an argv array [bash|sh,-lc|-c,s] or [pwsh|powershell,...,-Command,s] is
 # unwrapped, any other array joined), and cwd = workdir ?? cwd. turn_id is dropped, so the result reads as Claude input again.
 # Anything else from a non-Claude sender returns $null.
@@ -250,10 +257,8 @@ function ConvertFrom-VendorHookInput($HookInput, [string]$Vendor = '') {
             $input2 = if ($tool -eq 'Write') { [ordered]@{ file_path = $files[0].Path; content = $files[0].Added } }
             else { [ordered]@{ file_path = $files[0].Path; old_string = ''; new_string = $files[0].Added } }
         } else {
-            $root = [string](First $env:CLAUDE_PROJECT_DIR $cwd (Get-Location).Path)
-            $kept = @($files | Where-Object { -not $_.Path -or -not (Test-SecretScanExempt $_.Path $root) })
             $tool = 'Write'
-            $input2 = [ordered]@{ file_path = 'apply_patch: ' + ((@($files | ForEach-Object { First $_.Path '(no file)' })) -join ', '); content = (@($kept | ForEach-Object { $_.Added }) -join "`n") }
+            $input2 = [ordered]@{ file_path = 'apply_patch: ' + ((@($files | ForEach-Object { First $_.Path '(no file)' })) -join ', '); content = (@($files | ForEach-Object { $_.Added }) -join "`n") }
         }
     } elseif ('Bash', 'shell', 'local_shell', 'exec_command' -ccontains $name) {
         $cmd = $ti.command
@@ -312,14 +317,15 @@ function Find-Secrets([string]$Text) {
 
 # "secret in <file>: <kind>" for each file whose added lines in a unified diff (`git diff`, `git log -p`) match a
 # pattern. One regex pass per file and pattern: a per-line loop takes minutes on a multi-megabyte scene and outruns
-# the hook timeout.
-function Find-AddedSecrets([string]$Diff) {
+# the hook timeout. -NoExempt (worker output): the exempt files are scanned too.
+function Find-AddedSecrets([string]$Diff, [switch]$NoExempt) {
+    $exempt = -not $NoExempt -and -not (Test-SecretScanNoExempt)
     $problems = @()
     foreach ($section in [regex]::Split($Diff, '(?m)^\+\+\+ b/')) {
         $nl = $section.IndexOf("`n")
         if ($nl -lt 0) { continue }
         $file = $section.Substring(0, $nl).TrimEnd("`r")
-        if ($file -match $script:SecretScanExempt) { continue }
+        if ($exempt -and $file -match $script:SecretScanExempt) { continue }
         $added = [regex]::Replace($section.Substring($nl + 1), '(?m)^(?:[^+\n].*)?(?:\n|$)', '')
         $added = [regex]::Replace($added, '(?m)^\+', '')
         # JSON escapes quotes (\"), which hides quoted-value patterns in .jsonl traces.

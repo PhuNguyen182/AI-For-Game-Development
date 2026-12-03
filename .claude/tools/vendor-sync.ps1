@@ -11,7 +11,8 @@ Outputs, under <Root>:
   .agents/skills/<name>/**       exported skills: frontmatter name + description only, ${CLAUDE_SKILL_DIR} rewritten
   .codex/agents/<role>.toml      every role with codex: true
   .codex/rules/framework.rules   one forbidden prefix_rule per vendors.codex.forbidden_prefixes entry
-  .codex/hooks.json              PreToolUse: shell tool -> vendor-hook.ps1 -Check shell, patch tool -> -Check write
+  .codex/hooks.json              PreToolUse: shell tool -> vendor-hook.ps1 -Check shell, patch tool -> -Check write, each
+                                 run from the main checkout git names, never from the worker's worktree
   .githooks/*                    copies of .claude/vendors/githooks/* (chmod +x off Windows)
   .agents/generated.json         manifest: {"version","generator","inputs":{rel:sha256},"files":{rel:sha256}}
 Everything is built in memory, in ordinal order, UTF-8 without BOM, LF, with no timestamp and no absolute path; hashes
@@ -385,14 +386,55 @@ foreach ($prefix in @($Codex.forbidden_prefixes)) {
 Add-Output '.codex/rules/framework.rules' ($rules -join "`n")
 
 # ---- Codex hooks ----------------------------------------------------------------------------------------------------
+# A hook runs outside the worker's sandbox with the worktree as its cwd (probe P2), and the worker can write every file in
+# its worktree. So the command never runs a script by a relative path: it finds the main checkout from git's common dir
+# (the worktree's .git file, the main .git and the files outside the worktree are read-only to the worker), then runs that
+# checkout's .claude/hooks/vendor-hook.ps1. It denies, as JSON on stdout, when git cannot name a main checkout, when the
+# common dir is not a checkout's .git, when git or the main checkout lies inside a linked worktree above the cwd (any
+# folder holding a .git file), when the script is missing, or when it cannot start (a process-scope Bypass on Windows
+# first, as vendor-hook.ps1 gives its gates). The text is fixed: only the -Check word, from this script,
+# goes in; paths are read at run time as data, never as code. -EncodedCommand (UTF-16LE base64) keeps the one command
+# string free of quotes and $, so it reads the same whatever shell Codex hands it to.
+$VendorHookLauncher = @'
+function D([string]$m) { [Console]::Out.WriteLine('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked: ' + $m + ' - the call was not checked."}}'); [Console]::Out.Flush(); exit 0 }
+$s = $null
+try {
+    $q = [IO.Path]::DirectorySeparatorChar
+    $w = [IO.Path]::GetFullPath((Get-Location -PSProvider FileSystem).ProviderPath)
+    $L = @(); $d = $w
+    while ($d) { if ([IO.File]::Exists([IO.Path]::Combine($d, '.git'))) { $L += $d.TrimEnd('\', '/') + $q }; $d = [IO.Path]::GetDirectoryName($d) }
+    function I([string]$p) { $p = $p.TrimEnd('\', '/') + $q; foreach ($r in $L) { if ($p.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { return $true } }; return $false }
+    $x = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue)[0].Source
+    if (-not $x -or (I $x)) { D 'no git outside the worktree to find the main checkout' }
+    $g = @(& $x rev-parse --path-format=absolute --git-common-dir 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $g.Count -ne 1) { D 'git cannot name the main checkout' }
+    $c = [IO.Path]::GetFullPath([string]$g[0]).TrimEnd('\', '/')
+    if ([IO.Path]::GetFileName($c) -cne '.git' -or -not [IO.Directory]::Exists($c)) { D 'the git common dir is not a checkout .git folder' }
+    $m = [IO.Path]::GetDirectoryName($c)
+    if (I $m) { D 'the main checkout resolves inside a linked worktree' }
+    $s = [IO.Path]::Combine($m, '.claude', 'hooks', 'vendor-hook.ps1')
+    if (-not [IO.File]::Exists($s)) { D 'the main checkout has no .claude/hooks/vendor-hook.ps1' }
+} catch { D 'the vendor hook launcher failed' }
+try {
+    if ($env:OS -eq 'Windows_NT') { try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch {} }
+    & $s -Vendor codex -Check __CHECK__
+} catch { D 'vendor-hook.ps1 did not run' }
+exit $LASTEXITCODE
+'@
+function Get-VendorHookCommand([string]$CheckName) {
+    if ('shell', 'write' -cnotcontains $CheckName) { Stop-Input "vendor hook check '$CheckName' is not shell or write" }
+    $text = $VendorHookLauncher.Replace("`r`n", "`n").Replace('__CHECK__', $CheckName)
+    return 'pwsh -NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
+}
 $shellTool = [string]$Codex.hook_tools.shell; $writeTool = [string]$Codex.hook_tools.write
 if (-not $shellTool -or -not $writeTool) { Stop-Input 'vendors.codex.hook_tools needs shell and write' }
-$hookCmd = 'pwsh -NoProfile -NonInteractive -File .claude/hooks/vendor-hook.ps1 -Vendor codex -Check '
+$shellCmd = Get-VendorHookCommand 'shell'
+$writeCmd = Get-VendorHookCommand 'write'
 $hooks = [ordered]@{
     hooks = [ordered]@{
         PreToolUse = @(
-            [ordered]@{ matcher = $shellTool; hooks = @([ordered]@{ type = 'command'; command = $hookCmd + 'shell'; timeout = 120 }) }
-            [ordered]@{ matcher = $writeTool; hooks = @([ordered]@{ type = 'command'; command = $hookCmd + 'write'; timeout = 15 }) }
+            [ordered]@{ matcher = $shellTool; hooks = @([ordered]@{ type = 'command'; command = $shellCmd; timeout = 120 }) }
+            [ordered]@{ matcher = $writeTool; hooks = @([ordered]@{ type = 'command'; command = $writeCmd; timeout = 15 }) }
         )
     }
 }

@@ -14,7 +14,8 @@ stray writes into the main checkout around a worktree dispatch.
       Warns on stderr when <main>/.gitignore does not ignore .claude/worktrees/.
   -Apply -Worktree <path> -Base <sha>
       Stages everything in the worktree (git add -A), takes its change against Base (tracked, untracked, binary), scans
-      it with Find-AddedSecrets and Find-ForbiddenFiles (.claude/hooks/common.ps1), then git apply --check and git apply
+      it with Find-AddedSecrets -NoExempt (no file is exempt: the change is agent output) and Find-ForbiddenFiles
+      (.claude/hooks/common.ps1), then git apply --check and git apply
       into the main checkout's working tree. Nothing is staged or committed in the main checkout; nothing is ever reset.
       Refuses when the main checkout's HEAD is not Base, when a touched path is dirty (modified, staged or untracked) in
       the main checkout, on a secret or forbidden file, or when git apply --check fails. Prints one result line
@@ -241,10 +242,11 @@ try {
                 exit 0
             }
 
-            # 3. Secrets and files that never enter git. Samples are redacted by Find-Secrets.
+            # 3. Secrets and files that never enter git. Samples are redacted by Find-Secrets. -NoExempt: the worktree is an
+            # agent's output, so the files the hooks exempt (.claude/hooks/*.ps1 and the rest) are scanned too.
             $problems = @()
             $textDiff = Get-GitDiffText $wt (@('diff', '--cached', '--text', '--unified=0') + $diffOpts + @($baseSha))
-            $problems += @(Find-AddedSecrets $textDiff)
+            $problems += @(Find-AddedSecrets $textDiff -NoExempt)
             $problems += @(Find-ForbiddenFiles $wt $changes)
             if ($problems.Count) { Stop-Refused $problems }
 

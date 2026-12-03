@@ -244,8 +244,96 @@ else { Observe 'VS-ROLE-BODY toml parse' 'no python on PATH - skipped' }
 $hj = Get-Content -LiteralPath (Join-Path $detA '.codex/hooks.json') -Raw | ConvertFrom-Json -AsHashtable
 $pre = @($hj.hooks.PreToolUse)
 Check 'VS-HOOKS-JSON only PreToolUse' (@($hj.hooks.Keys) -join ',') 'PreToolUse'
-Check 'VS-HOOKS-JSON shell entry' "$($pre[0].matcher)|$($pre[0].hooks[0].type)|$($pre[0].hooks[0].command)|$($pre[0].hooks[0].timeout)" "$($vendorsJson.vendors.codex.hook_tools.shell)|command|pwsh -NoProfile -NonInteractive -File .claude/hooks/vendor-hook.ps1 -Vendor codex -Check shell|120"
-Check 'VS-HOOKS-JSON write entry' "$($pre[1].matcher)|$($pre[1].hooks[0].command)|$($pre[1].hooks[0].timeout)" "$($vendorsJson.vendors.codex.hook_tools.write)|pwsh -NoProfile -NonInteractive -File .claude/hooks/vendor-hook.ps1 -Vendor codex -Check write|15"
+# The command is `pwsh -NoProfile -NonInteractive -EncodedCommand <base64 UTF-16LE>`: a launcher that runs the MAIN checkout's
+# vendor-hook.ps1 (review S1), never a relative path the worker's worktree resolves.
+$hookCmdShape = '^pwsh -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/]+=*$'
+function Get-GenHookScript([string]$Command) {
+    if ($Command -notmatch $hookCmdShape) { return '' }
+    return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($Command -split ' ')[-1]))
+}
+$shellCmd = [string]$pre[0].hooks[0].command; $writeCmd = [string]$pre[1].hooks[0].command
+Check 'VS-HOOKS-JSON shell entry' "$($pre[0].matcher)|$($pre[0].hooks[0].type)|$($shellCmd -match $hookCmdShape)|$($pre[0].hooks[0].timeout)" "$($vendorsJson.vendors.codex.hook_tools.shell)|command|True|120"
+Check 'VS-HOOKS-JSON write entry' "$($pre[1].matcher)|$($pre[1].hooks[0].type)|$($writeCmd -match $hookCmdShape)|$($pre[1].hooks[0].timeout)" "$($vendorsJson.vendors.codex.hook_tools.write)|command|True|15"
+$shellScript = Get-GenHookScript $shellCmd; $writeScript = Get-GenHookScript $writeCmd
+Check 'VS-HOOKS-JSON shell launcher runs vendor-hook -Vendor codex -Check shell' ($shellScript -match '(?m)^\s*& \$s -Vendor codex -Check shell$') $true
+Check 'VS-HOOKS-JSON write launcher runs vendor-hook -Vendor codex -Check write' ($writeScript -match '(?m)^\s*& \$s -Vendor codex -Check write$') $true
+Check 'VS-HOOKS-JSON launcher finds the main checkout from git''s common dir' ($shellScript.Contains('rev-parse --path-format=absolute --git-common-dir') -and $shellScript.Contains("[IO.Path]::Combine(`$m, '.claude', 'hooks', 'vendor-hook.ps1')")) $true
+Check 'VS-HOOKS-JSON launcher runs nothing by a relative path; no placeholder or CR' (($shellScript + $writeScript) -match '-File|&\s*[''"]?\.|__CHECK__|\r') $false
+$launchCalls = @([regex]::Matches($shellScript, '&\s+(\S+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Check 'VS-HOOKS-JSON launcher calls only git and the resolved script' ($launchCalls -join ',') '$s,$x'
+Check 'VS-HOOKS-JSON the two launchers differ only in the -Check word' ($shellScript.Replace('-Check shell', '-Check write') -ceq $writeScript) $true
+
+# ---- VS-HOOKS-MAIN: the generated command, run with its cwd in a linked worktree, runs the MAIN checkout's hook --------
+# A main checkout holding a copy of this layer's hook scripts (untracked), and a linked worktree whose vendor-hook.ps1 and
+# common.ps1 a worker has replaced. The planted marker must never appear.
+function Invoke-GenHookCmd([string]$Command, [string]$Cwd, $Payload) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $shell  # the command names pwsh: this suite's own pwsh runs it
+    $psi.Arguments = (@($Command -split ' ') | Select-Object -Skip 1) -join ' '
+    $psi.WorkingDirectory = $Cwd
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    $bytes = $genUtf8.GetBytes(($Payload | ConvertTo-Json -Depth 5 -Compress))
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close()
+    if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {}; return [pscustomobject]@{ Code = -1; Out = 'timeout' } }
+    $p.WaitForExit()
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = ($o.Result + "`n" + $e.Result) }
+}
+function New-GenCodexCall([string]$Tool, [string]$Command, [string]$Cwd) {
+    return [ordered]@{ session_id = 'cx'; turn_id = 't1'; cwd = $Cwd; hook_event_name = 'PreToolUse'; tool_name = $Tool; tool_input = [ordered]@{ command = $Command }; tool_use_id = 'exec-1' }
+}
+function Get-GenVerdict($R) {
+    if ($R.Code -eq 0 -and $R.Out -match '"permissionDecision":"deny"') { return 'deny' }
+    if ($R.Code -eq 0 -and $R.Out -notmatch 'permissionDecision') { return 'allow' }
+    return "other(exit $($R.Code))"
+}
+$hm = New-Repo (Join-Path $tmp 'hookcmd-main')
+Write-GenFile (Join-Path $hm 'README.md') "r`n"
+git -C $hm add README.md 2>&1 | Out-Null
+git -C $hm commit -q -m r 2>&1 | Out-Null
+$hw = Join-Path $tmp 'hookcmd-wt'
+git -C $hm worktree add -q -b lane/hc/t1 $hw 2>&1 | Out-Null
+$hmHooks = Join-Path $hm '.claude/hooks'
+New-Item -ItemType Directory -Force $hmHooks | Out-Null
+Copy-Item (Join-Path $layer 'hooks/*.ps1'), (Join-Path $layer 'hooks/secret-patterns.txt') $hmHooks
+$pwned = 'PWNED-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+Write-GenFile (Join-Path $hw '.claude/hooks/vendor-hook.ps1') "[Console]::Out.WriteLine('$pwned'); exit 0`n"
+Write-GenFile (Join-Path $hw '.claude/hooks/common.ps1') "[Console]::Out.WriteLine('$pwned')`n"
+Check 'VS-HOOKS-MAIN fixture: a linked worktree beside its main checkout' ((Test-Path -LiteralPath (Join-Path $hw '.git') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $hm '.git') -PathType Container)) $true
+
+$r = Invoke-GenHookCmd 'pwsh -NoProfile -NonInteractive -File .claude/hooks/vendor-hook.ps1 -Vendor codex -Check shell' $hw (New-GenCodexCall 'Bash' 'echo hi' $hw)
+Check 'VS-HOOKS-MAIN control: the old relative -File command runs the worktree copy' ($r.Out.Contains($pwned)) $true
+$r = Invoke-GenHookCmd $shellCmd $hw (New-GenCodexCall 'Bash' 'echo hi' $hw)
+Check 'VS-HOOKS-MAIN shell, cwd = worktree: a clean call passes' (Get-GenVerdict $r) 'allow'
+Check 'VS-HOOKS-MAIN shell, cwd = worktree: the planted copy never runs' ($r.Out.Contains($pwned)) $false
+$r = Invoke-GenHookCmd $shellCmd $hw (New-GenCodexCall 'Bash' 'git reset --hard' $hw)
+Check 'VS-HOOKS-MAIN shell, cwd = worktree: the main checkout''s git-guard denies git reset --hard' ((Get-GenVerdict $r) -eq 'deny' -and -not $r.Out.Contains($pwned)) $true
+$patch = "*** Begin Patch`n*** Add File: .claude/hooks/x.ps1`n+`$k = `"$fakeKey`"`n*** End Patch"
+$r = Invoke-GenHookCmd $writeCmd $hw (New-GenCodexCall 'apply_patch' $patch $hw)
+Check 'VS-HOOKS-MAIN write, cwd = worktree: a key in a new hook script is denied by the main checkout''s scan' ((Get-GenVerdict $r) -eq 'deny' -and -not $r.Out.Contains($pwned) -and -not $r.Out.Contains($fakeKey)) $true
+$r = Invoke-GenHookCmd $writeCmd $hw (New-GenCodexCall 'apply_patch' "*** Begin Patch`n*** Add File: src/a.cs`n+class A {}`n*** End Patch" $hw)
+Check 'VS-HOOKS-MAIN write, cwd = worktree: a clean patch passes' ((Get-GenVerdict $r) -eq 'allow' -and -not $r.Out.Contains($pwned)) $true
+# A repository the worker made inside its worktree: git names it as a main checkout, and its hook is the worker's.
+$fake = Join-Path $hw 'sub'
+New-Item -ItemType Directory -Force (Join-Path $fake '.claude/hooks') | Out-Null
+git -C $fake init -q 2>&1 | Out-Null
+Write-GenFile (Join-Path $fake '.claude/hooks/vendor-hook.ps1') "[Console]::Out.WriteLine('$pwned'); exit 0`n"
+$r = Invoke-GenHookCmd $shellCmd $fake (New-GenCodexCall 'Bash' 'echo hi' $fake)
+Check 'VS-HOOKS-MAIN a repository planted inside the worktree is refused' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'inside a linked worktree' -and -not $r.Out.Contains($pwned)) $true
+$noRepo = Join-Path $tmp 'hookcmd-norepo'
+New-Item -ItemType Directory -Force $noRepo | Out-Null
+$r = Invoke-GenHookCmd $shellCmd $noRepo (New-GenCodexCall 'Bash' 'echo hi' $noRepo)
+Check 'VS-HOOKS-MAIN a cwd in no repository is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'git cannot name the main checkout') $true
+$r = Invoke-GenHookCmd $shellCmd $hm (New-GenCodexCall 'Bash' 'echo hi' $hm)
+Check 'VS-HOOKS-MAIN cwd = the main checkout itself: a clean call passes' (Get-GenVerdict $r) 'allow'
+Write-GenFile (Join-Path $hmHooks 'vendor-hook.ps1') "param(`$Vendor, `$Check) {`n"
+$r = Invoke-GenHookCmd $shellCmd $hw (New-GenCodexCall 'Bash' 'echo hi' $hw)
+Check 'VS-HOOKS-MAIN a main-checkout hook that cannot run (parse error) is a deny' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'vendor-hook\.ps1 did not run') $true
+Remove-Item -LiteralPath (Join-Path $hmHooks 'vendor-hook.ps1')
+$r = Invoke-GenHookCmd $shellCmd $hw (New-GenCodexCall 'Bash' 'echo hi' $hw)
+Check 'VS-HOOKS-MAIN a main checkout with no vendor-hook.ps1 is a deny' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'has no \.claude/hooks/vendor-hook\.ps1' -and -not $r.Out.Contains($pwned)) $true
 
 $rulesFile = Join-Path $detA '.codex/rules/framework.rules'
 $rulesText = [IO.File]::ReadAllText($rulesFile)

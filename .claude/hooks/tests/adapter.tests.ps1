@@ -3,7 +3,7 @@
 # Write-HookVerdict, Read-HookInput -NoEofWait) and vendor-hook.ps1, plus the editor-lock worktree rules (F3) and the
 # external-worker proxy in round-cap and editor-lock. A Claude payload and the Codex payload of the same action must give the
 # same verdict: Claude by exit code (2 blocks), Codex by the JSON permissionDecision deny on stdout with exit 0 (probe P2).
-# Ids: HK-ADAPT-{secret,guard,commit,push,unity,argv,root,failclosed}, HK-SECRET-{write,patch}, HK-RC-PROXY-{dispatch,count},
+# Ids: HK-ADAPT-{secret,guard,commit,push,unity,argv,root,failclosed,wt}, HK-SECRET-{write,patch,noexempt}, HK-RC-PROXY-{dispatch,count},
 # HK-LOCK-PROXY, HK-LOCK-WT-{acquire,acquire-none,check-cd,check-project}. Every secret is built at runtime from $fakeKey.
 
 # Invoke-HookUtf8 needs ConvertTo-NativeArg, and the unit checks need the adapter: -Part adapter skips the main body's load.
@@ -24,7 +24,23 @@ function AdCodex([string]$Tool, $ToolInput, [string]$Cwd) {
 function AdCodexShell([string]$Command, [string]$Cwd) { AdCodex 'Bash' @{ command = $Command } $Cwd }
 function AdCodexPatch([string]$Patch, [string]$Cwd) { AdCodex 'apply_patch' @{ command = $Patch } $Cwd }
 function AdPatch([string[]]$Body) { (@('*** Begin Patch') + $Body + @('*** End Patch')) -join "`n" }
-function AdRunCodex([string]$Check, [hashtable]$Payload) { Invoke-HookUtf8 'vendor-hook.ps1' $Payload @('-Vendor', 'codex', '-Check', $Check) }
+# vendor-hook.ps1 denies every call when it runs from inside a linked worktree (a .git file above it). When this suite runs
+# from one, its vendor-hook cases run a copy of the hook scripts in a temp folder outside any repository instead.
+function Test-AdInLinkedWorktree([string]$Dir) {
+    $d = [IO.Path]::GetFullPath($Dir)
+    while ($d) { if ([IO.File]::Exists([IO.Path]::Combine($d, '.git'))) { return $true }; $d = [IO.Path]::GetDirectoryName($d) }
+    return $false
+}
+$adHookDir = $hooks
+if (Test-AdInLinkedWorktree $hooks) {
+    $adHookDir = Join-Path $adRoot 'mainhooks'
+    New-Item -ItemType Directory -Force $adHookDir | Out-Null
+    Copy-Item (Join-Path $hooks '*.ps1'), (Join-Path $hooks 'secret-patterns.txt') $adHookDir
+    Observe 'HK-ADAPT: the suite runs from a linked worktree; vendor-hook cases use a copy of the hooks in' $adHookDir
+}
+# vendor-hook.ps1 from $adHookDir (Invoke-HookUtf8 reads $hooks, so a local one here wins).
+function AdVendorHook([hashtable]$Payload, [string[]]$HookArgs, [byte[]]$RawBytes = $null) { $hooks = $adHookDir; Invoke-HookUtf8 'vendor-hook.ps1' $Payload $HookArgs -RawBytes $RawBytes }
+function AdRunCodex([string]$Check, [hashtable]$Payload) { AdVendorHook $Payload @('-Vendor', 'codex', '-Check', $Check) }
 # 'deny', 'allow' or what else came back. Codex: a deny is exit 0 with the JSON; an allow is exit 0 with no decision at all.
 function AdCodexVerdict($R) {
     if ($R.Code -eq 0 -and $R.Out -match '"permissionDecision":"deny"' -and $R.Out -match '"permissionDecisionReason":"[^"]') { return 'deny' }
@@ -74,21 +90,39 @@ try {
     AdSame 'HK-SECRET-patch: a key added by an update that moves the file, Edit vs apply_patch' $cl $co 'deny'
     $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: .claude/hooks/x.ps1', "+$adKeyLine", '*** Add File: Assets/B.cs', "+$adKeyLine")) $sw)
     Check 'HK-SECRET-patch: an exempt first file does not let a key in the second through' (AdCodexVerdict $co) 'deny'
+    # Codex input is worker output: no file is exempt from the scan (review S2).
     $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: .claude/hooks/x.ps1', "+$adKeyLine", '*** Add File: Assets/B.cs', '+class B {}')) $sw)
-    Check 'HK-SECRET-patch: a key only in an exempt file of a two-file patch passes' (AdCodexVerdict $co) 'allow'
+    Check 'HK-SECRET-patch: a key only in a hook script of a two-file patch is denied (no exemption for worker output)' (AdCodexVerdict $co) 'deny'
+    $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: .claude/hooks/x.ps1', "+$adKeyLine")) $sw)
+    Check 'HK-SECRET-patch: apply_patch adding a key to a new .claude/hooks/x.ps1 is denied' (AdCodexVerdict $co) 'deny'
+    $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Update File: .claude/hooks/tests/run.ps1', '@@', '-x', "+$adKeyLine")) $sw)
+    Check 'HK-SECRET-patch: ... and a key added to the hook tests file' (AdCodexVerdict $co) 'deny'
+    $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: .claude/skills/secret-and-supply-chain-scan/x.md', "+$adKeyLine")) $sw)
+    Check 'HK-SECRET-patch: ... and a key added to the scan skill docs' (AdCodexVerdict $co) 'deny'
+    $co = AdRunCodex 'shell' (AdCodexShell ("apply_patch <<'EOF'`n" + (AdPatch @('*** Add File: .claude/hooks/y.ps1', "+$adKeyLine")) + "`nEOF") $sw)
+    Check 'HK-SECRET-patch: ... and a hook-script key in a patch run through the shell' (AdCodexVerdict $co) 'deny'
+    $env:FRAMEWORK_SECRET_SCAN_NO_EXEMPT = '1'
+    $r = Invoke-HookUtf8 'secret-scan.ps1' @{ session_id = 'cl-1'; cwd = $sw; tool_name = 'Write'; tool_input = @{ file_path = "$sw/.claude/hooks/x.ps1"; content = $adKeyLine } }
+    Remove-Item Env:FRAMEWORK_SECRET_SCAN_NO_EXEMPT
+    Check 'HK-SECRET-noexempt: secret-scan with FRAMEWORK_SECRET_SCAN_NO_EXEMPT=1 scans a hook script' $r.Code 2
+    $hkDiff = "diff --git a/.claude/hooks/x.ps1 b/.claude/hooks/x.ps1`n+++ b/.claude/hooks/x.ps1`n@@ -0,0 +1 @@`n+$adKeyLine`n"
+    Check 'HK-SECRET-noexempt: Find-AddedSecrets keeps the exemption by default (main-session commits)' @(Find-AddedSecrets $hkDiff).Count 0
+    Check 'HK-SECRET-noexempt: Find-AddedSecrets -NoExempt scans a hook script' ((@(Find-AddedSecrets $hkDiff -NoExempt) -join '|') -match 'secret in \.claude/hooks/x\.ps1: AWS access key') $true
+    Check 'HK-SECRET-noexempt: Test-SecretScanExempt -NoExempt is false for a hook script' (Test-SecretScanExempt '.claude/hooks/x.ps1' '' -NoExempt) $false
     $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Delete File: Assets/Old.cs')) $sw)
     Check 'HK-SECRET-patch: a deletion-only patch passes' (AdCodexVerdict $co) 'allow'
     $co = AdRunCodex 'shell' (AdCodexShell ("apply_patch <<'EOF'`n" + (AdPatch @('*** Add File: Assets/C.cs', "+$adKeyLine")) + "`nEOF") $sw)
     Check 'HK-SECRET-patch: a patch run through the shell is scanned too' (AdCodexVerdict $co) 'deny'
     $r = Invoke-HookUtf8 'secret-scan.ps1' (AdCodexPatch (AdPatch @('*** Add File: Assets/D.cs', "+$adKeyLine")) $sw)
     Check 'HK-SECRET-patch: secret-scan fed the Codex input directly normalises it and blocks' ($r.Code -eq 2 -and $r.Out -match 'secret-shaped value') $true
-    $r = Invoke-HookUtf8 'vendor-hook.ps1' @{ session_id = 'cl-1'; cwd = $sw; tool_name = 'Write'; tool_input = @{ file_path = "$sw/Assets/E.cs"; content = $adKeyLine } } @('-Vendor', 'claude', '-Check', 'write')
+    $r = AdVendorHook @{ session_id = 'cl-1'; cwd = $sw; tool_name = 'Write'; tool_input = @{ file_path = "$sw/Assets/E.cs"; content = $adKeyLine } } @('-Vendor', 'claude', '-Check', 'write')
     Check 'HK-SECRET-write: vendor-hook -Vendor claude blocks by exit 2, no JSON' ($r.Code -eq 2 -and $r.Out -notmatch 'permissionDecision') $true
 
     # ---- root: CLAUDE_PROJECT_DIR unset, the root is the cwd -------------------------------------------------------------
     $cl = Invoke-HookUtf8 'secret-scan.ps1' @{ session_id = 'cl-1'; cwd = $sw; tool_name = 'Write'; tool_input = @{ file_path = "$sw/.claude/hooks/x.ps1"; content = $adKeyLine } }
+    Check 'HK-ADAPT-root: no CLAUDE_PROJECT_DIR, a hook script under the cwd root is exempt for a Claude write' (AdClaudeVerdict $cl) 'allow'
     $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: .claude/hooks/x.ps1', "+$adKeyLine")) $sw)
-    AdSame 'HK-ADAPT-root: no CLAUDE_PROJECT_DIR, a hook script under the cwd root is exempt for both' $cl $co 'allow'
+    Check 'HK-ADAPT-root: ... and never for a Codex write (worker output)' (AdCodexVerdict $co) 'deny'
     $cl = Invoke-HookUtf8 'secret-scan.ps1' @{ session_id = 'cl-1'; cwd = $sw; tool_name = 'Write'; tool_input = @{ file_path = "$sw/Assets/.claude/hooks/x.ps1"; content = $adKeyLine } }
     $co = AdRunCodex 'write' (AdCodexPatch (AdPatch @('*** Add File: Assets/.claude/hooks/x.ps1', "+$adKeyLine")) $sw)
     AdSame 'HK-ADAPT-root: ... and a same-named folder deeper in the tree is not' $cl $co 'deny'
@@ -242,10 +276,10 @@ try {
     Remove-Item Env:CLAUDE_PROJECT_DIR
 
     # ---- fail closed -----------------------------------------------------------------------------------------------------
-    $r = Invoke-HookUtf8 'vendor-hook.ps1' @{} @('-Vendor', 'codex', '-Check', 'write') -RawBytes ([Text.Encoding]::ASCII.GetBytes('not json'))
+    $r = AdVendorHook @{} @('-Vendor', 'codex', '-Check', 'write') -RawBytes ([Text.Encoding]::ASCII.GetBytes('not json'))
     Check 'HK-ADAPT-failclosed: unreadable input is denied' (AdCodexVerdict $r) 'deny'
     # Blank, not empty: Invoke-HookUtf8 reads an empty -RawBytes as none.
-    $r = Invoke-HookUtf8 'vendor-hook.ps1' @{} @('-Vendor', 'codex', '-Check', 'shell') -RawBytes ([Text.Encoding]::ASCII.GetBytes("  `n"))
+    $r = AdVendorHook @{} @('-Vendor', 'codex', '-Check', 'shell') -RawBytes ([Text.Encoding]::ASCII.GetBytes("  `n"))
     Check 'HK-ADAPT-failclosed: blank input is denied' (AdCodexVerdict $r) 'deny'
     $r = AdRunCodex 'shell' (AdCodex 'web_search' @{ query = 'x' } $adRoot)
     Check 'HK-ADAPT-failclosed: an unknown Codex tool is denied' (AdCodexVerdict $r) 'deny'
@@ -253,9 +287,9 @@ try {
     Check 'HK-ADAPT-failclosed: a Codex shell call with no command is denied' (AdCodexVerdict $r) 'deny'
     $r = AdRunCodex 'write' (AdCodexPatch 'not a patch' $adRoot)
     Check 'HK-ADAPT-failclosed: an apply_patch body that is not a patch is denied' (AdCodexVerdict $r) 'deny'
-    $r = Invoke-HookUtf8 'vendor-hook.ps1' (AdCodexShell 'echo hi' $adRoot) @('-Vendor', 'codex', '-Check', 'bogus')
+    $r = AdVendorHook (AdCodexShell 'echo hi' $adRoot) @('-Vendor', 'codex', '-Check', 'bogus')
     Check 'HK-ADAPT-failclosed: an unknown -Check is denied' (AdCodexVerdict $r) 'deny'
-    $r = Invoke-HookUtf8 'vendor-hook.ps1' (AdCodexShell 'echo hi' $adRoot) @('-Vendor', 'gemini', '-Check', 'shell')
+    $r = AdVendorHook (AdCodexShell 'echo hi' $adRoot) @('-Vendor', 'gemini', '-Check', 'shell')
     Check 'HK-ADAPT-failclosed: an unknown -Vendor is denied' (AdCodexVerdict $r) 'deny'
     $r = Invoke-HookUtf8 'secret-scan.ps1' (AdCodex 'web_search' @{ query = 'x' } $adRoot)
     Check 'HK-ADAPT-failclosed: a gate fed an unknown Codex shape directly blocks' ($r.Code -eq 2 -and $r.Out -match 'no readable hook input') $true
@@ -264,18 +298,41 @@ try {
     New-Item -ItemType Directory -Force $bh | Out-Null
     Copy-Item (Join-Path $hooks 'vendor-hook.ps1'), (Join-Path $hooks 'common.ps1'), (Join-Path $hooks 'secret-patterns.txt') $bh
     Set-Content (Join-Path $bh 'git-guard.ps1') 'exit 3'
-    function AdBroken([hashtable]$Payload) { $hooks = $bh; AdRunCodex 'shell' $Payload }
+    function AdBroken([hashtable]$Payload) { $adHookDir = $bh; AdRunCodex 'shell' $Payload }
     $r = AdBroken (AdCodexShell 'git status' $adRoot)
     Check 'HK-ADAPT-failclosed: a gate that fails is a deny' ((AdCodexVerdict $r) -eq 'deny' -and $r.Out -match 'git-guard\.ps1 failed \(exit 3\)') $true
     Set-Content (Join-Path $bh 'common.ps1') 'throw "broken common"'
     $r = AdBroken (AdCodexShell 'echo hi' $adRoot)
     Check 'HK-ADAPT-failclosed: a common.ps1 that fails to load is a deny' (AdCodexVerdict $r) 'deny'
 
+    # ---- runs only from a main checkout (review S1): a worker can write every file in its linked worktree ---------------
+    $wm = Join-Path $adRoot 'wtmain'
+    New-Item -ItemType Directory -Force $wm | Out-Null
+    AdGit init -q $wm
+    Set-Content (Join-Path $wm 'R.txt') 'r'
+    AdGit -C $wm add R.txt
+    AdGit -C $wm -c user.name=t -c user.email=t@t -c core.hooksPath=NUL commit -q -m r
+    $wl = Join-Path $adRoot 'wtlinked'
+    AdGit -C $wm worktree add -q -b lane/s1/t $wl
+    Check 'fixture: a linked worktree exists' (Test-Path -LiteralPath (Join-Path $wl '.git') -PathType Leaf) $true
+    foreach ($d in @((Join-Path $wm '.claude/hooks'), (Join-Path $wl '.claude/hooks'))) {
+        New-Item -ItemType Directory -Force $d | Out-Null
+        Copy-Item (Join-Path $adHookDir '*.ps1'), (Join-Path $adHookDir 'secret-patterns.txt') $d
+    }
+    $wtMarker = Join-Path $adRoot 'wt-common-loaded.txt'
+    Set-Content (Join-Path $wl '.claude/hooks/common.ps1') "Set-Content -LiteralPath '$wtMarker' loaded"
+    function AdFrom([string]$Dir, [hashtable]$Payload) { $adHookDir = $Dir; AdRunCodex 'shell' $Payload }
+    $r = AdFrom (Join-Path $wl '.claude/hooks') (AdCodexShell 'echo hi' $wl)
+    Check 'HK-ADAPT-wt: vendor-hook.ps1 run from a linked worktree denies even a clean call' ((AdCodexVerdict $r) -eq 'deny' -and $r.Out -match 'linked worktree') $true
+    Check 'HK-ADAPT-wt: ... and never loads that worktree''s common.ps1' (Test-Path -LiteralPath $wtMarker) $false
+    $r = AdFrom (Join-Path $wm '.claude/hooks') (AdCodexShell 'echo hi' $wl)
+    Check 'HK-ADAPT-wt: control: the main checkout''s copy passes the same call' (AdCodexVerdict $r) 'allow'
+
     # Codex leaves the hook's stdin open after the JSON (probe P2): the verdict must come without end of input.
     function AdOpenStdin([string]$Check, [hashtable]$Payload) {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $shell
-        $psi.Arguments = (@('-NoProfile', '-NonInteractive', '-File', (Join-Path $hooks 'vendor-hook.ps1'), '-Vendor', 'codex', '-Check', $Check) | ForEach-Object { ConvertTo-NativeArg $_ }) -join ' '
+        $psi.Arguments = (@('-NoProfile', '-NonInteractive', '-File', (Join-Path $adHookDir 'vendor-hook.ps1'), '-Vendor', 'codex', '-Check', $Check) | ForEach-Object { ConvertTo-NativeArg $_ }) -join ' '
         $psi.UseShellExecute = $false
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true

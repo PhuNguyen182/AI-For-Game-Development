@@ -90,6 +90,7 @@ You are an external worker: a headless implementer started by the dispatcher in 
 - **No agents:** never start `codex`, `claude` or a sub-agent.
 - **Memory and search:** `mem q` is read-only. Never `mem add`, `xerj feedback`, `share` or `init`.
 - **Tests:** run the brief's `Test-command:` and report pass/total in `verified`. A check you could not run goes in `not_verified` with the reason; never claim one.
+- **Sandbox-blocked test:** the sandbox stops the `Test-command:` runner from starting (the VSTest testhost cannot connect, a Store `pwsh` cannot launch, access denied on the runner) → one `not_verified` entry `Test-command blocked by the sandbox: <cause>`, not a `verified` fail. On its own it does not make the step `Partial`: the dispatcher re-runs the `Test-command:` outside the sandbox, and that run is the verdict. Tests that ran and failed are a fail.
 - **Secrets:** never read, print or write credentials, keystores, `.env`, or files under `~/.ssh` or `~/.codex`; never print environment variables. A secret found in scope → `Blocked`.
 - **Infeasible:** a budget, platform, engine or spec limit no retry can change → `Failed` with `infeasible` = the limit and its evidence. Otherwise `infeasible` is `"none"`.
 - **Extras:** an extra envelope line the brief asks for (such as `Repro: BUG-#### reproduces | gone`) goes in `extras` as `{label, text}`.

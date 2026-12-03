@@ -9,6 +9,10 @@
 # The first child that blocks gives the verdict through Write-HookVerdict: Codex ignores exit 2 and blocks only on the
 # JSON deny on stdout (probe P2). Fails closed: unreadable input, an unknown shape, a bad parameter, a child that fails or
 # runs out of time, and any error here all deny.
+# Runs only from a main checkout: hooks run outside the worker's sandbox, and the worker can write its worktree, so a copy
+# of this script in a linked worktree denies before it loads common.ps1 or a gate from there. The hooks.json launcher
+# (vendor-sync.ps1) starts the main checkout's copy. The gates get FRAMEWORK_SECRET_SCAN_NO_EXEMPT=1: every write here is
+# worker output, so no file is exempt from the secret scan (common.ps1 Test-SecretScanExempt).
 param([string]$Vendor = 'codex', [string]$Check = '')
 
 # Needs nothing from common.ps1, so a common.ps1 that fails to load still denies.
@@ -21,6 +25,15 @@ function Deny-Call([string]$Message) {
 }
 $script:VendorName = $null
 trap { Deny-Call "Blocked: the vendor hook failed ($_) - the call was not checked." }
+
+# A .git file in this folder or any folder above it marks a linked worktree (or a submodule): never run from there.
+$up = [IO.Path]::GetFullPath($PSScriptRoot)
+while ($up) {
+    if ([IO.File]::Exists([IO.Path]::Combine($up, '.git'))) {
+        Deny-Call "Blocked: vendor-hook.ps1 runs from inside the linked worktree $up, which the worker can write - the call was not checked. Regenerate .codex/hooks.json with vendor-sync.ps1 so the hook runs from the main checkout."
+    }
+    $up = [IO.Path]::GetDirectoryName($up)
+}
 
 . "$PSScriptRoot/common.ps1"
 
@@ -55,6 +68,7 @@ function Invoke-Gate([string]$Script, [string[]]$GateArgs, $Payload, [hashtable]
     $psi.StandardOutputEncoding = $utf8
     $psi.StandardErrorEncoding = $utf8
     $psi.EnvironmentVariables['FRAMEWORK_HOOK_VENDOR'] = 'claude'
+    $psi.EnvironmentVariables['FRAMEWORK_SECRET_SCAN_NO_EXEMPT'] = '1'
     foreach ($k in $EnvVars.Keys) { $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k] }
     $p = [Diagnostics.Process]::Start($psi)
     $outRead = $p.StandardOutput.ReadToEndAsync()
