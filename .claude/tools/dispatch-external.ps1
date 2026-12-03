@@ -15,7 +15,8 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
   -SetStatus <vendor>=<state> [-ResetAt <iso>]
       claude ok|saver|stop, codex ok|off. Writes <main>/.workflow/vendor-status.json.
   -Status [-Json]
-      One line per vendor: `<vendor>: <state>[ (<class>)][ until <reset>]`. -Json is built in T11.
+      One line per vendor: `<vendor>: <state>[ (<class>)][ until <reset>]`.
+      -Json prints one version 1 JSON document with the effective state and metadata for each configured vendor.
   -Route -Role <r> -Step serial|lanes|fix|framework -Size S|M|L -Risk yes|no
       Prints `Route: <vendor>[ <model>/<effort>] - <reason>`.
   -SetAuto on|off
@@ -1873,13 +1874,28 @@ function Invoke-SetStatusMode {
 }
 
 function Invoke-StatusMode {
-    if ($Json) { Stop-Usage '-Status -Json is not built yet (T11, AC31)' }
     $main = Resolve-MainCheckout
     if (-not $main) { Stop-Usage 'run -Status from inside the main checkout or one of its worktrees' }
     $cfg = Get-VendorsOrStop $main
     $path = Get-StatusPath $main
     $doc = Read-StatusDoc $path
     if (-not $doc) { Stop-Internal "$path is not a vendor status document; -SetStatus rewrites it" }
+    if ($Json) {
+        $vendors = [ordered]@{}
+        foreach ($n in $cfg.vendors.Keys) {
+            $e = Get-VendorEntry $doc $n
+            $vendors[$n] = [ordered]@{
+                state = Get-EffectiveState $doc $n
+                reset_at = $e.reset_at
+                class = $e.class
+                auto = $e.auto
+                source = $e.source
+            }
+        }
+        $result = [ordered]@{ version = 1; vendors = $vendors }
+        [Console]::Out.WriteLine((ConvertTo-Json -InputObject $result -Depth 4 -Compress))
+        exit 0
+    }
     $names = [Collections.Generic.List[string]]::new()
     foreach ($n in @('claude', 'codex') + @($cfg.vendors.Keys | Sort-Object) + @($doc.vendors.Keys | Sort-Object)) { if (-not $names.Contains([string]$n)) { $names.Add([string]$n) } }
     foreach ($n in $names) {

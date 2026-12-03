@@ -2,7 +2,6 @@
 # Dot-sourced by vendor.tests.ps1: uses its Check, Observe, New-Repo, Join-Output, $tmp, $fakeKey, $shell, $layer, $testsDir.
 # Every case runs in throwaway repos and worktrees under $tmp with a fake codex (fixtures/fake-codex.ps1 behind a shim
 # exe compiled here); never this checkout, never a real codex, never the real home folder.
-# VS-STATUS-JSON is written failing on purpose: -Status -Json is built in T11 (AC31).
 
 $dispTool = Join-Path $layer 'tools/dispatch-external.ps1'
 $dispLane = Join-Path $layer 'tools/lane-worktree.ps1'
@@ -705,11 +704,42 @@ Check 'VS-STATUS-RACE the later reset_at wins' ([string]$st.vendors.claude.reset
 Check 'VS-STATUS-RACE no lock left behind' (Test-Path -LiteralPath (Join-Path $sm.Main '.workflow/vendor-status.json.lock')) $false
 [void](Invoke-Disp $sm.Main @('-SetStatus', 'claude=ok') $null)
 
-# Written failing on purpose: T11 (AC31, LIVE-E2E-FW) builds -Status -Json through Codex.
 $j = Invoke-Disp $sm.Main @('-Status', '-Json') $null
 $jsonOk = $false
 try { $doc = $j.Text | ConvertFrom-Json -AsHashtable; $jsonOk = ($j.Code -eq 0 -and $doc.vendors.codex.state -eq 'ok' -and $doc.vendors.claude.state -eq 'ok') } catch { }
-Check 'VS-STATUS-JSON -Status -Json prints vendor states as JSON (fails until T11 builds it)' $jsonOk $true
+Check 'VS-STATUS-JSON -Status -Json prints vendor states as JSON' $jsonOk $true
+
+$js = New-DispMain 'status-json' { param($c) $c.vendors['extra'] = @{} }
+$cfg = Get-Content -Raw -LiteralPath (Join-Path $js.Main '.claude/vendors/vendors.json') | ConvertFrom-Json -AsHashtable
+$statusRel = '.workflow/vendor-status.json'
+$statusPath = Join-Path $js.Main $statusRel
+$statusDoc = @{ version = 1; vendors = @{
+        codex = @{ state = 'exhausted'; reset_at = $future; class = 'limit'; auto = $false; source = 'test' }
+        claude = @{ state = 'unavailable'; reset_at = $past; class = 'server'; auto = $true; source = 'test' }
+    } }
+$statusText = $statusDoc | ConvertTo-Json -Depth 4
+Write-DispFile $js.Main $statusRel $statusText
+$j = Invoke-Disp $js.Main @('-Status', '-Json') $null
+$doc = $j.Text | ConvertFrom-Json -AsHashtable -DateKind String
+Check 'VS-STATUS-JSON exit 0' $j.Code 0
+Check 'VS-STATUS-JSON version 1' $doc.version 1
+Check 'VS-STATUS-JSON every configured vendor appears' (($doc.vendors.Keys | Sort-Object) -join ',') (($cfg.vendors.Keys | Sort-Object) -join ',')
+Check 'VS-STATUS-JSON missing entry defaults to ok with null metadata' ($doc.vendors['extra'] | ConvertTo-Json -Compress) '{"state":"ok","reset_at":null,"class":null,"auto":null,"source":null}'
+Check 'VS-STATUS-JSON future exhaustion keeps state and metadata' ($doc.vendors.codex | ConvertTo-Json -Compress) ('{"state":"exhausted","reset_at":"' + $future + '","class":"limit","auto":false,"source":"test"}')
+Check 'VS-STATUS-JSON expired unavailability reads ok' $doc.vendors.claude.state 'ok'
+Check 'VS-STATUS-JSON reads status without modifying it' ([IO.File]::ReadAllText($statusPath) -ceq $statusText) $true
+
+$statusDoc.vendors.codex.reset_at = $past
+Write-DispFile $js.Main $statusRel ($statusDoc | ConvertTo-Json -Depth 4)
+$j = Invoke-Disp $js.Main @('-Status', '-Json') $null
+$doc = $j.Text | ConvertFrom-Json -AsHashtable -DateKind String
+Check 'VS-STATUS-JSON expired exhaustion reads ok' $doc.vendors.codex.state 'ok'
+
+$statusDoc.vendors.codex.state = 'off'
+Write-DispFile $js.Main $statusRel ($statusDoc | ConvertTo-Json -Depth 4)
+$j = Invoke-Disp $js.Main @('-Status', '-Json') $null
+$doc = $j.Text | ConvertFrom-Json -AsHashtable -DateKind String
+Check 'VS-STATUS-JSON off stays off past reset_at' $doc.vendors.codex.state 'off'
 
 # ---- VS-ROUTE-* (AC37) -----------------------------------------------------------------------------------------
 $rm = New-DispMain 'route' $null
