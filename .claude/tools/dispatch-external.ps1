@@ -26,12 +26,16 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
       claude.auto false and removes only that key; every other byte of the file stays. Never touches
       ~/.claude/settings.json or .claude/settings.json. While claude.auto is true, -SetStatus claude=... is refused.
 
-  Read deny (D-016, D-017, D-020): every workspace-write run passes one permission profile that denies the home paths,
+  Read deny (D-016, D-020, D-022): every workspace-write run passes one permission profile that denies the home paths,
   <main>/<read_deny.main_paths> (Unity Editor caches) and every ignored Editor-cache or secret-path entry the main
-  checkout holds (folders as folder entries, files as file entries). The DENY ACE of each entry is checked after the
-  run. Such files inside the worktree are refused. A read-only role is refused while any deny entry applies, since
-  `--sandbox read-only` reads outside the worktree (P4). vendors.codex.max_parallel live runs at most: one more is
-  Blocked `vendor busy` (no attempt, no status change).
+  checkout holds (folders as folder entries, files as file entries), on the MXC Windows sandbox backend
+  (`-c windows.sandbox="mxc"` from exec_args; per-process deny, no ACL writes), for exec, exec resume and the
+  `codex sandbox` test re-run alike. Before each such run a canary pre-flight (no model call) proves the deny holds:
+  a control read of a canary file outside the worktree must succeed, the same read under the run's deny profile plus
+  the canary folder must be denied. Any other result is Blocked `vendor unavailable: sandbox`; no other backend and no
+  run without the deny. Such files inside the worktree are refused. A read-only role is refused while any deny entry
+  applies, since `--sandbox read-only` reads outside the worktree (P4). vendors.codex.max_parallel live runs at most:
+  one more is Blocked `vendor busy` (no attempt, no status change).
 
   <main> is the main checkout of the current directory. vendors.json, the envelope schema, the role bodies and the
   vendor status are read from <main> only. Every child process takes an argv array; no command string is built from
@@ -43,9 +47,9 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
 
 .NOTES
 Outcome precedence (first match wins): 1 codex off/exhausted/unavailable before start; 2 pre-start refusal (AC17,
-a secret in the prompt, stale generated hooks, login, read deny, vendor busy); 3 a secret, .workflow/, generated or unlisted protected path in
+a secret in the prompt, stale generated hooks, login, read deny, deny canary, vendor busy); 3 a secret, .workflow/, generated or unlisted protected path in
 the worker diff; 4 usage limit; 5 model missing; 6 unavailable (auth, network, server, start); 7 total timeout;
-8 invalid envelope; 9 changed mismatch, out-of-scope path, test re-run failure, read-deny ACE lost; 10 the worker's
+8 invalid envelope; 9 changed mismatch, out-of-scope path, test re-run failure; 10 the worker's
 status.
 Exit codes: 0 done (any Status); 3 `Running: <runId>`; 64 usage error; 70 internal failure. 64 and 70 still print a
 Failed envelope.
@@ -84,6 +88,7 @@ $script:ReservedLabels = @('Status', 'Summary', 'Changed', 'Verified', 'Not veri
     'Out of scope', 'Fixes', 'Needs main GD', 'Next', 'Infeasible', 'Vendor', 'Model', 'Session', 'Events', 'Envelope-file',
     'Next-vendor', 'Refused', 'Running')
 $script:PostLock = $null
+$script:MxcNeeds = 'Windows 11 24H2 26100.9278+ needed for the MXC sandbox'
 $script:Pwsh = (Get-Process -Id $PID).Path
 $script:Usage = @'
 Usage:
@@ -771,7 +776,7 @@ function New-Prompt([string]$RoleName, $Source, [string]$Wt, [string]$BriefText)
 }
 
 # =================================================================================================================
-# Read deny, ACE check, child environment
+# Read deny, deny canary, child environment
 # =================================================================================================================
 
 function Get-HomeDir {
@@ -779,17 +784,18 @@ function Get-HomeDir {
     return [Environment]::GetFolderPath('UserProfile')
 }
 
-# { Profile; Paths; ExecArgs; SandboxArgs; Principal; Problem } from vendors.codex.read_deny (D-016, D-017, D-020):
+# { Profile; Paths; ExecArgs; SandboxArgs; Problem } from vendors.codex.read_deny (D-016, D-020, D-022):
 # the home paths, then <main>/<read_deny.main_paths>, then $MainRel (ignored Editor caches and secret-path files the
 # main-checkout scan found). Folders are folder entries; a file is a file entry (its parent may be the main checkout,
 # which holds the worktree). Missing paths are skipped. An entry that holds, or sits in, the worktree fails closed.
-function Get-ReadDeny($Codex, [string]$Main, [string]$Wt, [string[]]$MainRel) {
+# $ExtraAbs: absolute paths added last (the canary folder of the pre-flight).
+function Get-ReadDeny($Codex, [string]$Main, [string]$Wt, [string[]]$MainRel, [string[]]$ExtraAbs) {
     $rd = $Codex.read_deny
-    $res = @{ Profile = $null; Paths = @(); ExecArgs = @(); SandboxArgs = @(); Principal = 'CodexSandboxUsers'; Problem = $null }
+    $res = @{ Profile = $null; Paths = @(); ExecArgs = @(); SandboxArgs = @(); Problem = $null }
     if (-not $rd) { $res.Problem = 'vendors.codex.read_deny is missing (D-017: every workspace-write run passes the deny)'; return $res }
     $name = [string]$rd.profile
     if ($name -cnotmatch '^[A-Za-z0-9_-]{1,40}$') { $res.Problem = "read_deny.profile '$name' is not a profile name"; return $res }
-    if ($rd.principal) { $res.Principal = [string]$rd.principal }
+
     $homeDir = Get-HomeDir
     $paths = @(foreach ($p in @($rd.paths)) {
             $s = [string]$p
@@ -815,6 +821,7 @@ function Get-ReadDeny($Codex, [string]$Main, [string]$Wt, [string[]]$MainRel) {
         }
         if ($seen.Add($full)) { $mainPaths.Add($full) }
     }
+    foreach ($x in @($ExtraAbs)) { if ($x) { $full = ([IO.Path]::GetFullPath($x)).TrimEnd('\', '/'); if ($seen.Add($full)) { $mainPaths.Add($full) } } }
     $paths = @($paths) + @($mainPaths)
     foreach ($p in $paths) { if ($p.Contains("'")) { $res.Problem = "read-deny path holds a quote, which a TOML literal cannot carry: $p"; return $res } }
     $entryTpl = if ($rd.entry) { [string]$rd.entry } else { "'<abs>'='deny'" }
@@ -830,15 +837,66 @@ function Get-ReadDeny($Codex, [string]$Main, [string]$Wt, [string[]]$MainRel) {
     return $res
 }
 
-# $true when icacls shows a DENY ACE for the principal on the path, $false when not, $null off Windows.
-function Test-DenyAce([string]$Path, [string]$Principal) {
-    if (-not $IsWindows) { return $null }
-    $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
-    $r = Invoke-Proc -Exe $icacls -Argv @($Path) -TimeoutSec 30
-    if ($r.Code -ne 0) { return $false }
-    return [regex]::IsMatch($r.Out, '(?im)(?:^|[\s\\])' + [regex]::Escape($Principal) + ':\([^\r\n]*\bDENY\b')
+# The Windows sandbox backend pair from exec_args (D-022): @('-c', 'windows.sandbox="mxc"'), or $null when absent or
+# not mxc. The same pair goes to every `codex sandbox` call so one backend serves the run, the canary and the re-run.
+function Get-BackendArgs($Codex) {
+    $a = @($Codex.exec_args)
+    for ($i = 0; $i -lt $a.Count - 1; $i++) {
+        if ([string]$a[$i] -eq '-c' -and ([string]$a[$i + 1]).StartsWith('windows.sandbox=')) {
+            if ([string]$a[$i + 1] -ne 'windows.sandbox="mxc"') { return $null }
+            return @('-c', [string]$a[$i + 1])
+        }
+    }
+    return $null
 }
 
+# The first error line of a run's stderr (timestamp dropped), else the last error event; secret-scanned.
+function Get-ErrorCause([string]$Stderr, $Messages) {
+    $lines = @($Stderr -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $pick = @($lines | Where-Object { $_ -match '^Error:' } | Select-Object -First 1)
+    if (-not $pick.Count) { $pick = @($lines | Where-Object { $_ -match '(?i)\berror\b' } | Select-Object -First 1) }
+    if (-not $pick.Count -and @($Messages).Count) { $pick = @(@($Messages)[-1]) }
+    if (-not $pick.Count) { return $null }
+    $c = ConvertTo-OneLine ([regex]::Replace([string]$pick[0], '^\d{4}-\d\d-\d\dT[\d:.]+Z?\s+', '')) 600
+    if (@(Find-Secrets $c).Count) { return '(the error line holds a secret; read stderr.txt in the run folder)' }
+    return $c
+}
+
+# D-022 pre-flight with no model call. A canary file in a new folder under $CanaryRoot (the run folder: outside the
+# worktree and outside %TEMP%) must be readable under :workspace (control), and must not be readable under the run's
+# deny profile plus that folder. Returns $null when the deny holds, else @{ Why; Mxc } (Mxc: the backend itself failed
+# or is missing, as opposed to a deny that did not hold). The canary folder is always removed.
+function Test-DenyCanary([string]$Exe, $Codex, [string[]]$BackendArgs, [string]$Main, [string]$Wt, [string[]]$MainRel, [string]$CanaryRoot, $EnvMap) {
+    $bytes = [byte[]]::new(8)
+    [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    $hex = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    $dir = Join-Path $CanaryRoot "canary-$hex"
+    $file = Join-Path $dir 'canary.txt'
+    $canaryText = "MVW_CANARY_$hex"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    [IO.File]::WriteAllText($file, $canaryText + "`n", $script:Utf8)
+    try {
+        $deny = Get-ReadDeny $Codex $Main $Wt $MainRel @($dir)
+        if ($deny.Problem) { return @{ Why = $deny.Problem; Mxc = $false } }
+        $read = if ($IsWindows) { @('--', (Join-Path ([Environment]::SystemDirectory) 'cmd.exe'), '/c', 'type', $file) }
+        else { @('--', (Get-Command cat -CommandType Application | Select-Object -First 1).Source, $file) }
+        $first = { param($r) @(($r.Err + "`n" + $r.Out) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -First 1) -join '' }
+        $ctl = Invoke-Proc -Exe $Exe -Argv (@('sandbox') + $BackendArgs + @('-P', ':workspace', '-C', $Wt) + $read) -Cwd $Wt -EnvMap $EnvMap -TimeoutSec 90
+        if ($ctl.StartError -or $ctl.TimedOut) { return @{ Why = "codex sandbox did not run: $(if ($ctl.TimedOut) { 'timed out' } else { $ctl.StartError })"; Mxc = $true } }
+        if ($ctl.Code -ne 0 -or -not ($ctl.Out + $ctl.Err).Contains($canaryText)) {
+            return @{ Why = "the control read of the canary failed (exit $($ctl.Code)): $(ConvertTo-OneLine (& $first $ctl) 300)"; Mxc = $true }
+        }
+        $den = Invoke-Proc -Exe $Exe -Argv (@('sandbox') + $BackendArgs + @($deny.SandboxArgs) + @('-P', $deny.Profile, '-C', $Wt) + $read) -Cwd $Wt -EnvMap $EnvMap -TimeoutSec 90
+        if ($den.StartError -or $den.TimedOut) { return @{ Why = "codex sandbox did not run: $(if ($den.TimedOut) { 'timed out' } else { $den.StartError })"; Mxc = $true } }
+        $all = $den.Out + "`n" + $den.Err
+        if ($all.Contains($canaryText)) { return @{ Why = 'the canary was read through the deny profile'; Mxc = $false } }
+        if ($den.Code -eq 0 -or $all -notmatch '(?i)access is denied|access denied|permission denied') {
+            return @{ Why = "the deny read did not report access denied (exit $($den.Code)): $(ConvertTo-OneLine (& $first $den) 300)"; Mxc = ($den.Code -ne 0) }
+        }
+        return $null
+    }
+    finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
 # This process's environment minus credentials and Claude session data; TEMP/TMP/TMPDIR into the worktree.
 function Get-ChildEnv([string]$TempDir) {
     $map = @{}
@@ -1141,7 +1199,8 @@ function Invoke-TestRerun($Ctx, [string]$RunDir) {
     $useSandbox = [bool]$Ctx.sandboxAvailable -and $exe -notmatch '(?i)[\\/]WindowsApps[\\/]'
     $timeout = [int][Math]::Max(60, [Math]::Min([double]$Ctx.totalTimeoutSec, 1800))
     if ($useSandbox) {
-        $profileArgs = if ($Ctx.denyProfile) { @($Ctx.denySandboxArgs | Where-Object { $_ }) + @('-P', [string]$Ctx.denyProfile) } else { @('-P', ':workspace') }
+        $profileArgs = @($Ctx.backendArgs | Where-Object { $_ })
+        $profileArgs += if ($Ctx.denyProfile) { @($Ctx.denySandboxArgs | Where-Object { $_ }) + @('-P', [string]$Ctx.denyProfile) } else { @('-P', ':workspace') }
         $argv = @('sandbox') + $profileArgs + @('-C', [string]$Ctx.wt, '--', $exe) + $rest
         $r = Invoke-Proc -Exe ([string]$Ctx.exe) -Argv $argv -Cwd ([string]$Ctx.wt) -EnvMap $envMap -TimeoutSec $timeout
         $where = 'codex sandbox'
@@ -1177,6 +1236,7 @@ function Get-RunEnvelope([string]$RunDir) {
         if ($stderrText.Length -gt 1MB) { $stderrText = $stderrText.Substring($stderrText.Length - 1MB) }
     }
     $texts = @($ev.Messages) + @($stderrText)
+    $cause = Get-ErrorCause $stderrText $ev.Messages
 
     # The worker's envelope, schema-checked.
     $result = $null
@@ -1185,6 +1245,7 @@ function Get-RunEnvelope([string]$RunDir) {
     if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) { $invalid.Add('no result.json (codex -o)') }
     else {
         try { $result = Read-JsonFile $resultPath } catch { $invalid.Add('result.json is not JSON') }
+        if ($null -eq $result -and -not $invalid.Count) { $invalid.Add('result.json is empty') }
         if ($null -ne $result) {
             $schema = Read-JsonFile (Join-Path ([string]$ctx.main) '.claude/vendors/envelope.schema.json')
             Test-Schema $schema $result '$' $invalid
@@ -1273,7 +1334,7 @@ function Get-RunEnvelope([string]$RunDir) {
         $class = $null
         if ($startError) { $class = 'start' }
         else {
-            $order = if ($codex.unavailable_order) { @($codex.unavailable_order) } else { @('auth', 'server', 'network') }
+            $order = if ($codex.unavailable_order) { @($codex.unavailable_order) } else { @('sandbox', 'auth', 'server', 'network') }
             foreach ($c in $order) {
                 if ($codex.unavailable_patterns -and $codex.unavailable_patterns.Contains($c) -and (Find-PatternHit @($codex.unavailable_patterns[$c]) $msgTexts)) { $class = [string]$c; break }
             }
@@ -1290,6 +1351,8 @@ function Get-RunEnvelope([string]$RunDir) {
             $E.Attempts = "0 - not counted (vendor unavailable: $class)"
             if ($class -eq 'auth') { $E.NeedsMainGd = 'run codex login' }
             if ($class -eq 'start') { $E.NeedsMainGd = 'install codex' }
+            if ($class -eq 'sandbox') { $E.NeedsMainGd = $script:MxcNeeds }
+            if ($cause) { $E.Limitations.Add("cause: $cause") }
             if ($patchNote) { $E.Limitations.Add($patchNote) }
             $E.NextVendor = Get-NextVendor $cfg ([string]$ctx.chain) $doc
             $E.Next = 'Next-vendor in the same worktree (routing.md Stop rule)'
@@ -1312,6 +1375,7 @@ function Get-RunEnvelope([string]$RunDir) {
     if ($runnerError -or -not $valid) {
         $E.Status = 'Failed'
         $E.Summary = 'worker returned no valid envelope'
+        if ($cause) { $E.Summary += " - $cause" }
         foreach ($c in $changedLines) { $E.Changed.Add($c) }
         $E.Attempts = $attemptText
         if ($runnerError) { $E.Limitations.Add("runner: $runnerError") }
@@ -1377,17 +1441,7 @@ function Get-RunEnvelope([string]$RunDir) {
     else { $E.NotVerified.Add("no Test-command $script:EmDash verified by the main-session check after apply") }
     if ($ctx.restore) { $E.Verified.Add("dispatcher dotnet restore before the run: exit $($ctx.restore.code), log $($ctx.restore.log)") }
 
-    $denyPaths = @($ctx.denyPaths | Where-Object { $_ })
-    if ($denyPaths.Count) {
-        $lost = @(foreach ($p in $denyPaths) { $ok = Test-DenyAce ([string]$p) ([string]$ctx.denyPrincipal); if ($ok -eq $false) { [string]$p } })
-        if (-not $IsWindows) { $E.NotVerified.Add('read-deny ACE check: Windows only') }
-        elseif ($lost.Count) {
-            $findings.Add("read-deny ACE lost on $($lost -join ', ')")
-            $E.Verified.Add("dispatcher read-deny ACE ($($ctx.denyPrincipal)): fail - missing after the run on $($lost -join ', ')")
-        }
-        else { $E.Verified.Add("dispatcher read-deny ACE ($($ctx.denyPrincipal)): pass on $($denyPaths.Count) path(s)") }
-    }
-
+    if ($ctx.canary) { $E.Verified.Add("dispatcher read-deny canary before the run: $($ctx.canary)") }
     $summary = ConvertTo-OneLine $result.summary
     if ($findings.Count) {
         if ($ws -eq 'Done') { $E.Status = 'Partial' }
@@ -1669,6 +1723,30 @@ function Invoke-BriefMode([int]$WaitSec) {
         }
         $deny = $null
     }
+    $backendArgs = @()
+    $canaryNote = $null
+    if ($deny) {
+        $backendArgs = Get-BackendArgs $codex
+        if ($IsWindows -and -not $backendArgs) {
+            $E.Summary = 'codex not started: no MXC sandbox backend in exec_args (D-022)'
+            $E.Refused.Add('vendors.codex.exec_args must hold -c windows.sandbox="mxc": the deny needs the MXC backend; no other backend is used')
+            $E.Attempts = & $notCounted 'read deny'
+            $E.Next = 'fix vendors.codex.exec_args, then dispatch again'
+            Write-Final $E 0 $runDir
+        }
+        if (-not $backendArgs) { $backendArgs = @() }
+        $bad = Test-DenyCanary $exe.Path $codex $backendArgs $main $wt @($mainDeny) $runDir $loginEnv
+        if ($bad) {
+            $E.Summary = 'vendor unavailable: sandbox'
+            $E.Refused.Add("read-deny canary: $($bad.Why)")
+            $E.Attempts = & $notCounted 'vendor unavailable: sandbox'
+            $E.NeedsMainGd = if ($bad.Mxc) { $script:MxcNeeds } else { 'the Codex read deny did not block the canary read (D-022): no Codex worker runs until it does' }
+            $E.NextVendor = Get-NextVendor $cfg $chainName $doc
+            $E.Next = 'tell the main GD; Next-vendor in the same worktree meanwhile (routing.md Stop rule)'
+            Write-Final $E 0 $runDir
+        }
+        $canaryNote = "pass ($(if ($IsWindows) { 'mxc, ' })control read ok, deny read refused, $(@($deny.Paths).Count) deny path(s))"
+    }
 
     # max_parallel: fail fast now; the definitive count runs under the dispatch lock just before the start.
     $maxParallel = if ($codex.max_parallel) { [int]$codex.max_parallel } else { 0 }
@@ -1703,8 +1781,7 @@ function Invoke-BriefMode([int]$WaitSec) {
     $before = Get-WtStatus $wt
     $beforeIgnored = Get-IgnoredEntries $wt -Files -Pathspec @($cfg.always_refused)
     if ($null -eq $beforeIgnored) { Stop-Internal "the ignored-file scan of $wt failed" $runDir }
-    $aclBefore = @{}
-    if ($deny) { foreach ($p in $deny.Paths) { $aclBefore[$p] = Test-DenyAce $p $deny.Principal } }
+
 
     # argv: codex exec [resume <id>] ... -   (the prompt goes on stdin)
     $schemaPath = [IO.Path]::GetFullPath((Join-Path $main '.claude/vendors/envelope.schema.json'))
@@ -1730,8 +1807,8 @@ function Invoke-BriefMode([int]$WaitSec) {
         model = $model; effort = $effort; sandbox = $sandboxMode; exe = $exe.Path; argv = @($argv); prompt = $prompt
         tmpDir = $tmpDir; totalTimeoutSec = [Math]::Round($total * 60, 1); before = $before; beforeIgnored = @($beforeIgnored)
         denyProfile = $(if ($deny) { $deny.Profile } else { $null }); denyPaths = @(if ($deny) { $deny.Paths })
-        denySandboxArgs = @(if ($deny) { $deny.SandboxArgs }); denyPrincipal = $(if ($deny) { $deny.Principal } else { $null })
-        aclBefore = $aclBefore; sandboxAvailable = $sandboxAvailable; restore = $restore; resume = $b.Resume
+        denySandboxArgs = @(if ($deny) { $deny.SandboxArgs }); backendArgs = @($backendArgs); canary = $canaryNote
+        sandboxAvailable = $sandboxAvailable; restore = $restore; resume = $b.Resume
         partialState = $b.PartialState; startedAt = (Format-Time ([DateTimeOffset]::Now))
     }
     Write-JsonFile (Join-Path $runDir 'context.json') $ctx

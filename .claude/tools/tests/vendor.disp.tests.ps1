@@ -58,7 +58,6 @@ function New-DispMain([string]$Name, [scriptblock]$Patch) {
     git -C $main commit -q -m 'fixture' 2>&1 | Out-Null
     $cfg = Get-Content -Raw -LiteralPath (Join-Path $layer 'vendors/vendors.json') | ConvertFrom-Json -AsHashtable
     $cfg.vendors.codex.exe = $dispShim
-    $cfg.vendors.codex.read_deny.principal = 'ANONYMOUS LOGON'
     $cfg.test_exes = @($cfg.test_exes) + 'cmd'
     if ($Patch) { & $Patch $cfg }
     Write-DispFile $main '.claude/vendors/vendors.json' ($cfg | ConvertTo-Json -Depth 12)
@@ -150,6 +149,9 @@ function Get-DispRecords([string]$Dir, [string]$Kind) {
         })
 }
 function New-DispRec([string]$Name) { return (Join-Path $tmp "disp-rec-$Name") }
+# codex sandbox calls split into the D-022 canary pre-flight (reads canary.txt) and the rest (the test re-run).
+function Get-DispCanary([string]$Dir) { return @(Get-DispRecords $Dir 'sandbox' | Where-Object { ($_.Argv -join ' ') -match 'canary\.txt' }) }
+function Get-DispRerun([string]$Dir) { return @(Get-DispRecords $Dir 'sandbox' | Where-Object { ($_.Argv -join ' ') -notmatch 'canary\.txt' }) }
 function Read-DispStatus($Fx) {
     $p = Join-Path $Fx.Main '.workflow/vendor-status.json'
     if (-not (Test-Path -LiteralPath $p)) { return $null }
@@ -211,10 +213,11 @@ $runId = ((Split-Path $runDir -Leaf) -replace '^csharp-engineer-codex-', '')
 $ptr = Join-Path $std.Main ".workflow/runs/$runId"
 Check 'VS-DISP-RENDER .workflow/runs/<runId> points at the run folder' ((Test-Path -LiteralPath $ptr) -and ([IO.File]::ReadAllText($ptr).Trim() -eq $runDir)) $true
 Check 'VS-DISP-RENDER test re-run passed' ($r.Text -match 'dispatcher test re-run \(codex sandbox\): pass') $true
-$sb = @(Get-DispRecords $rec 'sandbox')
+$sb = @(Get-DispRerun $rec)
 $sbOk = $sb.Count -eq 1 -and (Get-DispArgAfter $sb[0].Argv '-P') -eq 'fwworker' -and [IO.Path]::GetFullPath((Get-DispArgAfter $sb[0].Argv '-C')) -eq [IO.Path]::GetFullPath($wt.Path) -and
     ([string]$sb[0].Argv[[Array]::IndexOf([object[]]$sb[0].Argv, '--') + 1]) -match '(?i)^[a-z]:\\.*cmd\.exe$'
 Check 'VS-DISP-RENDER re-run under codex sandbox -P fwworker -C <wt> -- <absolute exe>' $sbOk $true
+Check 'VS-DISP-RENDER re-run on the MXC backend (D-022)' ($sb.Count -eq 1 -and (Test-DispSubsequence $sb[0].Argv @('-c', 'windows.sandbox="mxc"'))) $true
 Check 'VS-DISP-RENDER .tmp-codex removed' (Test-Path -LiteralPath (Join-Path $wt.Path '.tmp-codex')) $false
 Check 'VS-DISP-RENDER worktree change left in place (not applied)' ((Get-DispGit $std.Main @('status', '--porcelain', '--', 'src')) -eq '') $true
 
@@ -302,7 +305,7 @@ Check 'VS-DISP-BRIEF-SECRET Refused: secret in brief' ($r.Text -match '(?m)^Refu
 Check 'VS-DISP-BRIEF-SECRET codex never started' (@(Get-DispRecords $rec 'exec').Count) 0
 Check 'VS-DISP-BRIEF-SECRET redacted sample only' ($r.Text.Contains($fakeKey)) $false
 
-# ---- VS-DISP-ARGV (AC21, P-cfg, D-015..D-017) + read-deny ACE lost ----------------------------------------------
+# ---- VS-DISP-ARGV (AC21, P-cfg, D-015, D-016, D-022) + VS-DISP-CANARY ----------------------------------------------
 $homeDeny = Join-Path $tmp 'disp-home-deny'
 New-Item -ItemType Directory -Force (Join-Path $homeDeny '.ssh'), (Join-Path $homeDeny '.aws') | Out-Null
 $wt = New-DispWt $std 'argv'
@@ -333,16 +336,56 @@ Check 'VS-DISP-ARGV no --sandbox with the deny profile' ($a -ccontains '--sandbo
 Check 'VS-DISP-ARGV inline project trust for the main checkout' (Test-DispSubsequence $a @('-c', $trust)) $true
 Check 'VS-DISP-ARGV --dangerously-bypass-hook-trust' ($a -ccontains '--dangerously-bypass-hook-trust') $true
 Check 'VS-DISP-ARGV last element - (prompt on stdin)' ([string]$a[-1]) '-'
-Check 'VS-DISP-ACE-lost Status: Partial' (Get-DispField $r.Text 'Status') 'Partial'
-Check 'VS-DISP-ACE-lost names the path' ($r.Text -match 'read-deny ACE lost on .*\.ssh') $true
+Check 'VS-DISP-ARGV -c windows.sandbox="mxc" (D-022)' (Test-DispSubsequence $a @('-c', 'windows.sandbox="mxc"')) $true
+Check 'VS-DISP-ARGV Status: Done' (Get-DispField $r.Text 'Status') 'Done'
 
-# A deny ACE present after the run passes (the fake adds one for the Anonymous Logon SID; the fixture's principal).
-$homeAce = Join-Path $tmp 'disp-home-ace'
-New-Item -ItemType Directory -Force (Join-Path $homeAce '.ssh') | Out-Null
-$wt = New-DispWt $std 'ace'
-$r = Invoke-DispRun $std $wt $null $null @{ USERPROFILE = $homeAce; HOME = $homeAce; FAKE_CODEX_ACE = (Join-Path $homeAce '.ssh') }
-Check 'VS-DISP-ACE-kept Status: Done' (Get-DispField $r.Text 'Status') 'Done'
-Check 'VS-DISP-ACE-kept Verified names the ACE check' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 1 path') $true
+# Canary pre-flight (D-022): a control read under :workspace, then the same read under the run's deny profile plus
+# the canary folder, both on MXC, before codex exec; the canary folder is removed afterwards.
+$cn = @(Get-DispCanary $rec)
+$ctl = @($cn | Where-Object { (Get-DispArgAfter $_.Argv '-P') -eq ':workspace' })
+$den = @($cn | Where-Object { (Get-DispArgAfter $_.Argv '-P') -eq 'fwworker' })
+$canFile = if ($den.Count) { [string]$den[0].Argv[-1] } else { '' }
+$canDir = if ($canFile) { Split-Path $canFile -Parent } else { '' }
+$denPerm = if ($den.Count) { [string](@($den[0].Argv | Where-Object { ([string]$_).StartsWith('permissions.fwworker=') }) | Select-Object -First 1) } else { '' }
+Check 'VS-DISP-CANARY two sandbox reads (control, deny)' "$($ctl.Count)/$($den.Count)" '1/1'
+Check 'VS-DISP-CANARY both on MXC' (@($cn | Where-Object { Test-DispSubsequence $_.Argv @('-c', 'windows.sandbox="mxc"') }).Count) 2
+Check 'VS-DISP-CANARY deny profile = run entries + the canary folder' ($denPerm.Contains($denyEntry) -and $denPerm.Contains("'$canDir'='deny'")) $true
+Check 'VS-DISP-CANARY folder outside the worktree, in the run folder' (([bool]$canDir) -and $canDir.StartsWith($runDir) -and -not $canDir.StartsWith($wt.Path)) $true
+Check 'VS-DISP-CANARY folder removed' ([bool]$canDir -and -not (Test-Path -LiteralPath $canDir)) $true
+$order = @(Get-ChildItem -LiteralPath $rec -Filter '*.argv.json' | Sort-Object Name | ForEach-Object { ($_.Name -split '-', 2)[1] -replace '\.argv\.json$', '' } | Where-Object { $_ -in 'sandbox', 'exec' })
+Check 'VS-DISP-CANARY ran before codex exec' ($order -join ',') 'sandbox,sandbox,exec'
+Check 'VS-DISP-CANARY Verified names the pass' ($r.Text -match 'read-deny canary before the run: pass \(mxc, control read ok, deny read refused, 2 deny path') $true
+foreach ($c in @(
+        @{ Name = 'leak'; Mode = 'leak'; Needs = 'the Codex read deny did not block the canary read (D-022): no Codex worker runs until it does'; Why = 'the canary was read through the deny profile' },
+        @{ Name = 'nomxc'; Mode = 'nomxc'; Needs = 'Windows 11 24H2 26100.9278+ needed for the MXC sandbox'; Why = 'the control read of the canary failed' })) {
+    $wt = New-DispWt $std "canary-$($c.Name)"
+    $rec = New-DispRec "canary-$($c.Name)"
+    $r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_SANDBOX = $c.Mode; USERPROFILE = $homeDeny; HOME = $homeDeny }
+    Check "VS-DISP-CANARY-$($c.Name) Blocked: vendor unavailable: sandbox" "$(Get-DispField $r.Text 'Status')|$(Get-DispField $r.Text 'Summary')" 'Blocked|vendor unavailable: sandbox'
+    Check "VS-DISP-CANARY-$($c.Name) Refused names the canary result" ($r.Text -match ('(?m)^Refused: read-deny canary: ' + [regex]::Escape($c.Why))) $true
+    Check "VS-DISP-CANARY-$($c.Name) Needs main GD" (Get-DispField $r.Text 'Needs main GD') $c.Needs
+    Check "VS-DISP-CANARY-$($c.Name) codex exec never started" (@(Get-DispRecords $rec 'exec').Count) 0
+    Check "VS-DISP-CANARY-$($c.Name) no attempt, no status change" (((Get-DispField $r.Text 'Attempts') -match '^0/4 - not counted') -and $null -eq (Read-DispStatus $std)) $true
+    Check "VS-DISP-CANARY-$($c.Name) canary folder removed" (@(Get-ChildItem -LiteralPath (Get-DispRunDir $r.Text) -Directory -Filter 'canary-*').Count) 0
+}
+
+# ---- VS-DISP-STARTFAIL: codex fails before any event (no envelope) ----------------------------------------------
+$wt = New-DispWt $std 'startfail'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_MODE = 'startfail' }
+Check 'VS-DISP-STARTFAIL sandbox start failure: Blocked vendor unavailable: sandbox' "$(Get-DispField $r.Text 'Status')|$(Get-DispField $r.Text 'Summary')" 'Blocked|vendor unavailable: sandbox'
+Check 'VS-DISP-STARTFAIL Needs main GD: MXC build' (Get-DispField $r.Text 'Needs main GD') 'Windows 11 24H2 26100.9278+ needed for the MXC sandbox'
+Check 'VS-DISP-STARTFAIL cause from stderr' ($r.Text -match 'cause: Error: thread/start: thread/start failed: .*refusing to run unsandboxed') $true
+Check 'VS-DISP-STARTFAIL no attempt counted' ((Get-DispField $r.Text 'Attempts') -match '^0 - not counted \(vendor unavailable: sandbox\)') $true
+$st = Read-DispStatus $std
+Check 'VS-DISP-STARTFAIL state unavailable (sandbox)' ("$($st.vendors.codex.state)/$($st.vendors.codex.class)") 'unavailable/sandbox'
+[void](Invoke-Disp $std.Main @('-SetStatus', 'codex=ok') $null)
+Remove-Item -LiteralPath (Join-Path $std.Main '.workflow/vendor-status.json') -Force
+$wt = New-DispWt $std 'startfail-other'
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_MODE = 'startfail-other' }
+Check 'VS-DISP-STARTFAIL other cause: Status: Failed (never none)' (Get-DispField $r.Text 'Status') 'Failed'
+Check 'VS-DISP-STARTFAIL other cause: Summary names the stderr cause' (Get-DispField $r.Text 'Summary') 'worker returned no valid envelope - Error: thread/start: thread/start failed: error creating thread: the fake session store is unreadable (code -32603)'
+Check 'VS-DISP-STARTFAIL other cause: Attempts from the brief' (Get-DispField $r.Text 'Attempts') '1/4'
+Check 'VS-DISP-STARTFAIL other cause: empty result.json named' ($r.Text -match 'envelope: result\.json is empty') $true
 
 # ---- VS-DISP-RESUME (AC36) -------------------------------------------------------------------------------------
 $wt = New-DispWt $std 'resume'
@@ -354,6 +397,7 @@ $a = @(if ($ex.Count) { $ex[0].Argv })
 Check 'VS-DISP-RESUME argv starts exec resume <id>' ((@($a | Select-Object -First 3)) -join ' ') "exec resume $sid"
 Check 'VS-DISP-RESUME same exec_args flags' (Test-DispSubsequence $a @($realCfg.vendors.codex.exec_args)) $true
 Check 'VS-DISP-RESUME --ignore-user-config' ($a -ccontains '--ignore-user-config') $true
+Check 'VS-DISP-RESUME -c windows.sandbox="mxc"' (Test-DispSubsequence $a @('-c', 'windows.sandbox="mxc"')) $true
 Check 'VS-DISP-RESUME deny profile and trust' ((Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) -and ($a -ccontains '--dangerously-bypass-hook-trust')) $true
 Check 'VS-DISP-RESUME --cd the new worktree' ([IO.Path]::GetFullPath((Get-DispArgAfter $a '--cd')) -eq [IO.Path]::GetFullPath($wt.Path)) $true
 Check 'VS-DISP-RESUME Status: Done' (Get-DispField $r.Text 'Status') 'Done'
@@ -379,7 +423,7 @@ Check 'VS-DISP-STDIN prompt lists the exported skill' ($stdin.Contains('.agents/
 Check 'VS-DISP-STDIN unexported skill not listed' ($stdin.Contains('csharp-standards/SKILL.md')) $false
 Check 'VS-DISP-NOMIRROR worker status kept (Done)' (Get-DispField $r.Text 'Status') 'Done'
 Check 'VS-DISP-NOMIRROR Not verified line' ($r.Text.Contains("Not verified: no Test-command $dispEm verified by the main-session check after apply")) $true
-Check 'VS-DISP-NOMIRROR no re-run' (@(Get-DispRecords $rec 'sandbox').Count) 0
+Check 'VS-DISP-NOMIRROR no re-run' (@(Get-DispRerun $rec).Count) 0
 
 # ---- VS-DISP-FIX (AC30) ----------------------------------------------------------------------------------------
 $wt = New-DispWt $std 'fix'
@@ -450,18 +494,18 @@ $r = Invoke-DispRun $std $wt $null @('Partial state from codex: src/Partial.cs -
 Check 'VS-DISP-REFUSE-dirty with Partial state from: runs, Done' (Get-DispField $r.Text 'Status') 'Done'
 Check 'VS-DISP-REFUSE-dirty with Partial state from: earlier change not counted' ($r.Text -match 'changed vs git status: pass \(0 path') $true
 # Ignored secret-path files. Main checkout (D-020): no refusal, the file is read-denied for the run (a file entry,
-# and its DENY ACE is checked after the run). Worktree: still refused.
+# also in the canary's deny profile). Worktree: still refused.
 $envFile = Join-Path $std.Full '.env'
 Write-DispFile $std.Main '.env' "NAME=value`n"
 $wt = New-DispWt $std 'ref-secretfile'
 $rec = New-DispRec 'ref-secretfile'
-$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_ACE = $envFile }
+$r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 $ex = @(Get-DispRecords $rec 'exec')
 $a = @(if ($ex.Count) { $ex[0].Argv })
 Remove-Item -LiteralPath $envFile -Force
 Check 'VS-DISP-REFUSE-secretfile main: not refused, runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
 Check 'VS-DISP-REFUSE-secretfile main: .env is a read-deny file entry' (@($a | Where-Object { ([string]$_).StartsWith('permissions.fwworker=') -and ([string]$_).Contains("'$envFile'='deny'") }).Count) 1
-Check 'VS-DISP-REFUSE-secretfile main: its ACE is checked' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 1 path') $true
+Check 'VS-DISP-REFUSE-secretfile main: the canary ran with it' ($r.Text -match 'read-deny canary before the run: pass \(mxc, control read ok, deny read refused, 1 deny path') $true
 $wt = New-DispWt $std 'ref-secretfile-wt'
 Write-DispFile $wt.Path 'keys/release.keystore' 'binary'
 $r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
@@ -469,14 +513,14 @@ Check 'VS-DISP-REFUSE-secretfile worktree: Blocked' (Get-DispField $r.Text 'Stat
 Check 'VS-DISP-REFUSE-secretfile worktree: Refused names the keystore' ($r.Text -match '(?m)^Refused: ignored secret-path file in the worktree: keys/release\.keystore') $true
 Check 'VS-DISP-REFUSE-secretfile worktree: codex never started' (@(Get-DispRecords $rec 'exec').Count) 1
 
-# ---- VS-DISP-DENY-MAIN (D-020): a Unity-like main checkout -> exact deny argv, ACE checked on every entry --------
+# ---- VS-DISP-DENY-MAIN (D-020, D-022): a Unity-like main checkout -> exact deny argv, canary over every entry -----
 $uni = New-DispMain 'unity' $null
 foreach ($rel in 'Library/ArtifactDB', 'Temp/UnityLockfile', 'Logs/Editor.log', 'UserSettings/EditorUserSettings.asset') { Write-DispFile $uni.Main $rel "cache`n" }
 Write-DispFile $uni.Main '.env' "NAME=value`n"
 $wt = New-DispWt $uni 'denymain'
 $rec = New-DispRec 'denymain'
 $denyFull = @(foreach ($rel in 'Library', 'Temp', 'Logs', 'UserSettings', '.env') { Join-Path $uni.Full $rel })
-$r = Invoke-DispRun $uni $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_ACE = ($denyFull -join ';') }
+$r = Invoke-DispRun $uni $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 $ex = @(Get-DispRecords $rec 'exec')
 $a = @(if ($ex.Count) { $ex[0].Argv })
 $expectPerm = "permissions.fwworker={extends=':workspace', filesystem={" + (@($denyFull | ForEach-Object { "'$_'='deny'" }) -join ', ') + '}}'
@@ -485,12 +529,13 @@ Check 'VS-DISP-DENY-MAIN exact deny argv: -c <profile with the 4 cache folders a
 Check 'VS-DISP-DENY-MAIN -c default_permissions="fwworker"' (Test-DispSubsequence $a @('-c', 'default_permissions="fwworker"')) $true
 Check 'VS-DISP-DENY-MAIN no --sandbox' ($a -ccontains '--sandbox') $false
 Check 'VS-DISP-DENY-MAIN Status: Done' (Get-DispField $r.Text 'Status') 'Done'
-Check 'VS-DISP-DENY-MAIN ACE checked on all 5 entries' ($r.Text -match 'read-deny ACE \(ANONYMOUS LOGON\): pass on 5 path') $true
-# The deny outlives a run (P4b); strip the fake's ACEs so the next run finds them lost.
-foreach ($p in $denyFull) { & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $p '/remove:d' '*S-1-5-7' | Out-Null }
-$wt = New-DispWt $uni 'denymain-lost'
-$r = Invoke-DispRun $uni $wt $null $null $null
-Check 'VS-DISP-DENY-MAIN a lost ACE on a main entry -> Partial naming it' ((Get-DispField $r.Text 'Status') -eq 'Partial' -and $r.Text -match 'read-deny ACE lost on .*Library') $true
+Check 'VS-DISP-DENY-MAIN -c windows.sandbox="mxc"' (Test-DispSubsequence $a @('-c', 'windows.sandbox="mxc"')) $true
+$den = @(Get-DispCanary $rec | Where-Object { (Get-DispArgAfter $_.Argv '-P') -eq 'fwworker' })
+$denPerm = if ($den.Count) { [string](@($den[0].Argv | Where-Object { ([string]$_).StartsWith('permissions.fwworker=') }) | Select-Object -First 1) } else { '' }
+$canDir = if ($den.Count) { Split-Path ([string]$den[0].Argv[-1]) -Parent } else { '' }
+$expectCanary = "permissions.fwworker={extends=':workspace', filesystem={" + (@(@($denyFull) + @($canDir) | ForEach-Object { "'$_'='deny'" }) -join ', ') + '}}'
+Check 'VS-DISP-DENY-MAIN canary profile = the 5 entries + the canary folder, in order' $denPerm $expectCanary
+Check 'VS-DISP-DENY-MAIN canary passed over 5 entries' ($r.Text -match 'read-deny canary before the run: pass \(mxc, control read ok, deny read refused, 5 deny path') $true
 
 # ---- VS-DISP-READONLY: --sandbox read-only takes no deny, so a read-only run is refused while deny entries apply ---
 $ro = New-DispMain 'ro' { param($c) $c.roles['csharp-engineer'].sandbox = 'read-only' }

@@ -16,7 +16,8 @@
         "--disable", "plugins",
         "--disable", "memories",
         "--disable", "image_generation",
-        "-c", "web_search=\"disabled\""
+        "-c", "web_search=\"disabled\"",
+        "-c", "windows.sandbox=\"mxc\""
       ],
       "hook_trust": {
         "decision": "D-015",
@@ -24,7 +25,7 @@
         "args": ["-c", "projects={'<main-lower>'={trust_level='trusted'}}", "--dangerously-bypass-hook-trust"]
       },
       "read_deny": {
-        "decision": "D-016, D-017, D-020",
+        "decision": "D-016, D-020, D-022 (MXC backend, per-process deny, canary pre-flight; replaces the D-017 ACE check)",
         "applies_to_sandbox": "workspace-write",
         "replaces": "--sandbox",
         "profile": "fwworker",
@@ -66,8 +67,14 @@
         "(?i)the '(?<model>[^']+)' model is not supported",
         "(?i)\\bmodel_not_found\\b|\\bmodel not found\\b"
       ],
-      "unavailable_order": ["auth", "server", "network"],
+      "unavailable_order": ["sandbox", "auth", "server", "network"],
       "unavailable_patterns": {
+        "sandbox": [
+          "(?i)refusing to run unsandboxed",
+          "(?i)failed to prepare (?:fs |windows )?sandbox",
+          "(?i)windows sandbox failed",
+          "(?i)\\bmxc\\b[^\\r\\n]*(?:unavailable|not available|unsupported|not supported)"
+        ],
         "auth": [
           "(?i)\\bunauthori[sz]ed\\b",
           "(?i)\\bmissing bearer\\b",

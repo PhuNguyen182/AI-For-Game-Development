@@ -11,15 +11,20 @@ Started through fake-codex-shim.exe, which passes the real argv base64-encoded i
   login status        exit 0 "Logged in using ChatGPT", or exit 1 "Not logged in" when FAKE_CODEX_LOGIN=out.
   sandbox --help      exit 0.
   sandbox ... -C <dir> -- <exe> <args...>   records argv, runs <exe> <args...> in <dir>, passes its exit code back.
+                      Like MXC, it denies a command whose argument starts with a 'path'='deny' entry of the -P profile
+                      ("Access is denied.", exit 1).
 
 Environment:
   FAKE_CODEX_RECORD    folder: each call writes <nnn>-<kind>.argv.json, .stdin.txt and .pid
-  FAKE_CODEX_MODE      ok (default) | invalid-json | limit | unauth | network | server | model | silent-fail
+  FAKE_CODEX_MODE      ok (default) | invalid-json | limit | unauth | network | server | model | silent-fail |
+                       startfail (the 2026-12-02 unelevated-sandbox stderr, no events, empty -o, exit 1) |
+                       startfail-other (an unclassified thread/start error, same shape)
+  FAKE_CODEX_SANDBOX   leak (sandbox ignores the deny) | nomxc (sandbox fails when asked for windows.sandbox="mxc")
   FAKE_CODEX_FILES     path to a JSON array of {path, text} (or {path, delete: true}), applied under --cd
   FAKE_CODEX_ENVELOPE  path to the JSON text the worker returns (ok mode); default: a Done envelope with no changes
   FAKE_CODEX_THREAD    thread id for thread.started (default: a new GUID)
   FAKE_CODEX_SLEEP     seconds to sleep before the result
-  FAKE_CODEX_ACE       ;-separated paths that get a DENY (R) ACE for the Anonymous Logon SID (stands in for the sandbox ACE)
+
   FAKE_CODEX_LOGIN     out -> login status fails
 #>
 $ErrorActionPreference = 'Stop'
@@ -67,6 +72,20 @@ if ($verb -eq 'sandbox') {
     if ($sep -lt 0 -or $sep -ge $argv.Count - 1 -or -not $dir) { [Console]::Error.WriteLine('fake codex sandbox: need -C <dir> -- <exe> ...'); exit 2 }
     $exe = $argv[$sep + 1]
     $rest = @($argv | Select-Object -Skip ($sep + 2))
+    if ($env:FAKE_CODEX_SANDBOX -eq 'nomxc' -and $argv -ccontains 'windows.sandbox="mxc"') {
+        [Console]::Error.WriteLine('windows sandbox failed: the MXC sandbox is not available on this Windows build'); exit 1
+    }
+    $profileName = Get-OptionValue '-P'
+    if ($env:FAKE_CODEX_SANDBOX -ne 'leak' -and $profileName -and -not $profileName.StartsWith(':')) {
+        $denied = @(foreach ($a in $argv) {
+                if (([string]$a).StartsWith("permissions.$profileName=")) { foreach ($m in [regex]::Matches([string]$a, "'([^']+)'='deny'")) { $m.Groups[1].Value } }
+            })
+        foreach ($a in $rest) {
+            foreach ($d in $denied) {
+                if (([string]$a).StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) { [Console]::Error.WriteLine('Access is denied.'); exit 1 }
+            }
+        }
+    }
     Push-Location -LiteralPath $dir
     try { & $exe @rest; $code = $LASTEXITCODE } finally { Pop-Location }
     exit $code
@@ -81,6 +100,18 @@ $out = Get-OptionValue '-o'
 $model = Get-OptionValue '-m'
 $thread = if ($env:FAKE_CODEX_THREAD) { $env:FAKE_CODEX_THREAD } else { [guid]::NewGuid().ToString() }
 
+# A start failure: stderr only, no event, an empty -o file (as codex 0.172 leaves it), exit 1.
+if ($env:FAKE_CODEX_MODE -in 'startfail', 'startfail-other') {
+    $cause = if ($env:FAKE_CODEX_MODE -eq 'startfail') {
+        'failed to load AGENTS.md instructions for environment `local`: failed to prepare fs sandbox: failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed'
+    }
+    else { 'the fake session store is unreadable' }
+    [Console]::Error.WriteLine('2026-12-02T12:17:15.928796Z ERROR codex_core::session: Failed to create session: ' + $cause)
+    [Console]::Error.WriteLine('Error: thread/start: thread/start failed: error creating thread: ' + $cause + ' (code -32603)')
+    if ($out) { [IO.File]::WriteAllText($out, '', $utf8) }
+    exit 1
+}
+
 Write-Event @{ type = 'thread.started'; thread_id = $thread }
 Write-Event @{ type = 'turn.started' }
 
@@ -94,11 +125,7 @@ if ($env:FAKE_CODEX_FILES -and $cd) {
     }
     Write-Event @{ type = 'item.completed'; item = @{ id = 'item_1'; type = 'file_change'; status = 'completed' } }
 }
-if ($env:FAKE_CODEX_ACE) {
-    foreach ($acePath in ($env:FAKE_CODEX_ACE -split ';' | Where-Object { $_ })) {
-        & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $acePath '/deny' '*S-1-5-7:(R)' | Out-Null
-    }
-}
+
 if ($env:FAKE_CODEX_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_CODEX_SLEEP) }
 
 function Stop-Failed([string]$Message) {
