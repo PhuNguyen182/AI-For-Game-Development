@@ -1371,9 +1371,14 @@ def ledger_migrate(ctx) -> str:
 
 CSV_LIMIT = 1000  # per value; the longest line of the data migrated from markdown is 818
 BOM = b"\xef\xbb\xbf"
-DECISION_KINDS = ("decision", "extra-round", "stop-rule", "waiver", "accepted-gap")
+DECISION_KINDS = ("decision", "extra-round", "stop-rule", "waiver", "accepted-gap", "vendor-downgrade")
 JOURNAL_KINDS = ("extra-round", "stop-rule")  # written by feature extra-round / stop-rule beside their journal event
 RX_NOTE_STATE = re.compile(r"Open|Debt|Promoted:\S.*")
+# A log row's worker: the vendor id, then optionally :<model>/<effort>, e.g. codex:gpt-6.2-sol/medium.
+RX_VENDOR = re.compile(r"[a-z][a-z0-9-]*(:[A-Za-z0-9._/-]+)?")
+DEFAULT_VENDOR = "claude"
+# Rows left out of the dispatch share (`csv render log --by vendor`): the main session's own work and note rows.
+RX_NOT_DISPATCH = re.compile(r"(?i)\s*(main session|notes)\b")
 # A cell a spreadsheet would run as a formula when the CSV is opened: refused, never rewritten. A spreadsheet reads any
 # leading - as a formula, whatever follows it, so - is refused like = + @.
 RX_FORMULA = re.compile(r"[=+\-@\t\r]")
@@ -1396,8 +1401,9 @@ class Table:
 
 
 TABLES = {
-    "log": Table("log", "log.csv", "L", ("id", "agent", "lane", "changed", "verified", "attempts", "limitations"), "feature",
-                 ("ID", "Agent", "Lane", "Changed", "Verified", "Attempts", "Limitations"), required=("agent",)),
+    "log": Table("log", "log.csv", "L", ("id", "agent", "vendor", "lane", "changed", "verified", "attempts", "limitations"), "feature",
+                 ("ID", "Agent", "Vendor", "Lane", "Changed", "Verified", "Attempts", "Limitations"), required=("agent", "vendor"),
+                 defaults={"vendor": DEFAULT_VENDOR}),
     "tests": Table("tests", "tests.csv", "T", ("id", "criterion", "test_id", "mode", "owner", "last_result"), "feature",
                    ("ID", "Criterion", "Test id", "Mode", "Owner", "Last result"), required=("criterion",)),
     "decisions": Table("decisions", "decisions.csv", "D", ("id", "date", "kind", "decision", "cost"), "feature",
@@ -1411,6 +1417,9 @@ TABLES = {
     "notes": Table("notes", "NOTES.csv", "N", ("id", "date", "topic", "text", "anchor", "state"), "root",
                    ("ID", "Date", "Topic", "Text", "Anchor", "State"), required=("text",), defaults={"state": "Open"}),
 }
+# A table's header before a column was added. A file with it is a "fix" problem: csv doctor --fix and the next csv add or
+# update rewrite it with the current header, each added column holding the table's default, every other cell as it was.
+LEGACY_COLUMNS = {"log": ("id", "agent", "lane", "changed", "verified", "attempts", "limitations")}
 
 
 def csv_cleaner(ctx) -> journal.Cleaner:
@@ -1467,6 +1476,8 @@ def csv_value(cleaner, table: Table, field: str, value, required: bool) -> str:
         raise Refused("source: expected BUG-####, a feature slug or framework")
     elif table.name == "notes" and field == "state" and not RX_NOTE_STATE.fullmatch(text):
         raise Refused("state: expected Open, Debt or Promoted:<doc>")
+    elif table.name == "log" and field == "vendor" and not RX_VENDOR.fullmatch(text):
+        raise Refused("vendor: expected <vendor> or <vendor>:<model>/<effort>, lower-case vendor id, e.g. claude or codex:gpt-6.2-sol/medium")
     return text
 
 
@@ -1501,15 +1512,16 @@ def csv_row(table: Table, data: dict, cleaner, internal=False, fill_date=True) -
     return row
 
 
-def csv_bytes(table: Table, rows) -> bytes:
+def csv_bytes(table: Table, rows, columns=None) -> bytes:
     """Header plus rows (dicts or raw lists), LF, UTF-8 with no BOM, RFC 4180 quoting by the csv module. Every new
     value passed csv_value, so none is a formula; a planted one in an old row is written back as it is and csv doctor
-    reports it for a hand fix."""
+    reports it for a hand fix. `columns`: the header to write, the table's own by default."""
+    columns = tuple(columns or table.columns)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
-    w.writerow(table.columns)
+    w.writerow(columns)
     for r in rows:
-        w.writerow([r.get(c, "") for c in table.columns] if isinstance(r, dict) else r)
+        w.writerow([r.get(c, "") for c in columns] if isinstance(r, dict) else r)
     return buf.getvalue().encode("utf-8")
 
 
@@ -1548,8 +1560,10 @@ class CsvFile:
 
     def __init__(self, table: Table, path: Path, rel: str):
         self.table, self.path, self.rel = table, path, rel
-        self.records = []  # (line, cells) per data row, as parsed
+        self.records = []  # (line, cells) per data row, as parsed; a legacy-header row is upgraded to the current columns
+        self.raw_records = []  # (line, cells) per data row exactly as parsed: what a blocked legacy file is written back as
         self.problems = []  # (kind, text): kind is "block" (writes refused), "fix" (doctor --fix repairs) or "dup"
+        self.legacy = None  # the LEGACY_COLUMNS header the file has, if it has that one
         self.readable = True
         self.exists = path.exists()
         if self.exists:
@@ -1584,23 +1598,33 @@ class CsvFile:
         if not parsed:
             self.problem("fix", "empty file: never written by the CLI; doctor --fix deletes it")
             return
-        header = parsed[0][1]
-        if tuple(header) != self.table.columns:
-            self.problem("block", "header is %s, expected %s" % (shown(",".join(header), 200), ",".join(self.table.columns)))
-            self.readable = False
-            return
+        header = tuple(parsed[0][1])
+        if header != self.table.columns:
+            if header != LEGACY_COLUMNS.get(self.table.name):
+                self.problem("block", "header is %s, expected %s" % (shown(",".join(header), 200), ",".join(self.table.columns)))
+                self.readable = False
+                return
+            self.legacy = header
+            added = [c for c in self.table.columns if c not in header]
+            self.problem("fix", "legacy header without %s: doctor --fix or the next csv add or update rewrites it, %s"
+                         % (", ".join(added), ", ".join("%s %s in every row" % (c, self.table.defaults.get(c) or "empty") for c in added)))
         seen = {}
         for line, cells in parsed[1:]:
             if not cells:
                 self.problem("fix", "line %d: blank line" % line)
                 continue
-            if tuple(cells) == self.table.columns:
+            if tuple(cells) == header:
                 self.problem("fix", "line %d: repeated header row (a union merge of two new files)" % line)
                 continue
-            self.records.append((line, cells))
-            if len(cells) != len(self.table.columns):
-                self.problem("block", "line %d: %d values, expected %d" % (line, len(cells), len(self.table.columns)))
+            self.raw_records.append((line, cells))
+            if len(cells) != len(header):
+                self.records.append((line, cells))
+                self.problem("block", "line %d: %d values, expected %d" % (line, len(cells), len(header)))
                 continue
+            if self.legacy:
+                old = dict(zip(header, cells))
+                cells = [old[c] if c in old else self.table.defaults.get(c, "") for c in self.table.columns]
+            self.records.append((line, cells))
             for col, v in zip(self.table.columns, cells):
                 if "\n" in v or "\r" in v:
                     self.problem("block", "line %d: a line break in %s" % (line, col))
@@ -1730,10 +1754,18 @@ def cmd_csv_add(ctx, a):
     data = journal.read_stdin_json(True)
     row = csv_row(table, data, cleaner)
     f = open_table(ctx, table, a.feature)
+    legacy = f.legacy
     rid = f.append(row)
     cleaner.report()
     print(rid)
+    if legacy:
+        legacy_note(f)
     return 0
+
+
+def legacy_note(f: CsvFile):
+    """One stderr line when a write upgraded a legacy header: stdout keeps its contract (the id, or the update line)."""
+    print("records: %s: legacy header upgraded to %s" % (f.rel, ",".join(f.table.columns)), file=sys.stderr)
 
 
 def cmd_csv_update(ctx, a):
@@ -1767,11 +1799,13 @@ def cmd_csv_update(ctx, a):
         v = csv_value(cleaner, table, field, value, field in table.required)
         if v != row[field]:
             changes[field] = v
-    if changes:
+    if changes or f.legacy:  # a legacy header is upgraded by any update, a no-change one included
         row.update(changes)
         write_atomic(f.path, csv_bytes(table, rows))
     cleaner.report()
     print("%s updated: %s" % (a.id, ", ".join(sorted(changes))) if changes else "%s: no change" % a.id)
+    if f.legacy:
+        legacy_note(f)
     return 0
 
 
@@ -1794,9 +1828,48 @@ def cmd_csv_list(ctx, a):
 
 def cmd_csv_render(ctx, a):
     table = TABLES[a.table]
+    if a.by:
+        return render_by_vendor(ctx, a)
+    if a.all or a.json:
+        raise UsageError("csv render: --all and --json go with --by vendor only")
+    if not a.feature:
+        raise UsageError("csv render: --feature <slug> is required")
     f = open_table(ctx, table, a.feature)
     f.refuse_blocking()
     print("\n".join(csv_render_lines(table, f.rows())))
+    return 0
+
+
+def render_by_vendor(ctx, a):
+    """The dispatch share per vendor: log rows grouped on the vendor id (the part before `:`), leaving out the main
+    session's and note rows. Read-only: a legacy header counts as vendor claude, a blocking problem refuses."""
+    if a.table != "log":
+        raise UsageError("csv render: --by vendor is for the log table only")
+    if bool(a.feature) == bool(a.all):
+        raise UsageError("csv render log --by vendor: give exactly one of --feature <slug> or --all")
+    table = TABLES["log"]
+    if a.all:
+        base = ctx.workflow / "features"
+        slugs = sorted(p.parent.name for p in base.glob("*/%s" % table.file)) if base.is_dir() else []
+        files = [CsvFile(table, ctx.file(table_rel(ctx, table, s)), table_rel(ctx, table, s)) for s in slugs if RX_SLUG.fullmatch(s)]
+    else:
+        files = [open_table(ctx, table, a.feature)]
+    counts = {}
+    for f in files:
+        f.refuse_blocking()
+        for r in f.rows():
+            if RX_NOT_DISPATCH.match(r["agent"]):
+                continue
+            vendor = (r["vendor"] or DEFAULT_VENDOR).split(":", 1)[0]
+            counts[vendor] = counts.get(vendor, 0) + 1
+    total = sum(counts.values())
+    rows = [{"vendor": v, "dispatches": n, "share": round(100.0 * n / total, 1)}
+            for v, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    print("\n".join(["| Vendor | Dispatches | Share |", "|---|---|---|"]
+                    + ["| %s | %d | %.1f%% |" % (md_cell(r["vendor"]), r["dispatches"], r["share"]) for r in rows]))
     return 0
 
 
@@ -1820,9 +1893,17 @@ def value_problems(f: CsvFile, cleaner) -> list:
 
 def repaired_csv(f: CsvFile) -> tuple[bytes | None, list]:
     """The file with later duplicates renumbered past the high water, merge-left header rows and blank lines dropped,
-    BOM and CRLF gone. Malformed rows are written back as they are: reported, never guessed at."""
+    BOM and CRLF gone, a legacy header upgraded. Malformed rows are written back as they are: reported, never guessed at;
+    so a legacy file with a blocking problem keeps its legacy header and rows, which stay aligned with it."""
     top, seen, done, out = f.top(), set(), [], []
-    for line, cells in f.records:
+    records, columns = f.records, f.table.columns
+    if f.legacy:
+        if any(k == "block" for k, _ in f.problems):
+            records, columns = f.raw_records, f.legacy
+        else:
+            added = [c for c in f.table.columns if c not in f.legacy]
+            done.append("%s: header upgraded, %s added to %d row(s)" % (f.rel, ", ".join(added), len(f.records)))
+    for line, cells in records:
         cells = list(cells)
         if cells and f.table.rx_id.fullmatch(cells[0]):
             if cells[0] in seen:
@@ -1831,7 +1912,7 @@ def repaired_csv(f: CsvFile) -> tuple[bytes | None, list]:
                 cells[0] = f.table.fmt_id(top)
             seen.add(cells[0])
         out.append(cells)
-    return (csv_bytes(f.table, out) if out else None), done
+    return (csv_bytes(f.table, out, columns) if out else None), done
 
 
 def feature_tables(ctx, slug: str, name: str | None) -> tuple[list, list]:
@@ -2008,7 +2089,7 @@ RX_ANY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 DECISION_HEADINGS = ("## main gd decisions", "## gd decisions")
 MIGRATED_SECTIONS = {"## log": "log", "## tests": "tests", "## known limitations": "limitations",
                      "## main gd decisions": "decisions", "## gd decisions": "decisions", "## bugs": "bugs"}
-LOG_HEADS = {"agent": "agent", "lane": "lane", "changed": "changed", "verified": "verified"}
+LOG_HEADS = {"agent": "agent", "vendor": "vendor", "lane": "lane", "changed": "changed", "verified": "verified"}
 TEST_HEADS = {"criterion": "criterion", "test id": "test_id", "mode": "mode", "owner": "owner", "last result": "last_result"}
 MIGRATE_BY = "migrate"
 MIGRATE_ERRORS = 50  # problem lines listed per run
@@ -2918,9 +2999,13 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("table", choices=list(TABLES), nargs="?" if name == "doctor" else None)
         if name == "update":
             s.add_argument("id")
-        s.add_argument("--feature", required=True, help="the feature's slug")
+        s.add_argument("--feature", required=name != "render", help="the feature's slug")
         if name == "list":
             s.add_argument("--json", action="store_true")
+        if name == "render":
+            s.add_argument("--by", choices=["vendor"], help="log only: Vendor | Dispatches | Share, main session and Notes rows left out")
+            s.add_argument("--all", action="store_true", help="with --by: every feature's log.csv")
+            s.add_argument("--json", action="store_true", help="with --by: the same rows as JSON")
         if name == "doctor":
             s.add_argument("--fix", action="store_true", help="renumber duplicate ids, drop merge-left headers, normalize BOM and CRLF")
     sub.add_parser("mirror", help="copy unmirrored limitations into the feature root's DEBT.csv").add_argument("--feature", required=True)

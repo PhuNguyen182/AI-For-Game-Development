@@ -15,22 +15,22 @@ namespace _Project.Scripts.Match.DataControllers
 
         public CommandSampler(PlayerControls controls)
         {
-            this._controls = controls;
+            _controls = controls;
         }
 
         public void Tick()
         {
-            Vector2 move = this._controls.Gameplay.Move.ReadValue<Vector2>();
-            this._pending.MoveX = move.x;
-            this._pending.MoveY = move.y;
-            if (this._controls.Gameplay.Jump.WasPressedThisFrame())
-                this._pending.Buttons |= CommandButtons.Jump;
+            Vector2 move = _controls.Gameplay.Move.ReadValue<Vector2>();
+            _pending.MoveX = move.x;
+            _pending.MoveY = move.y;
+            if (_controls.Gameplay.Jump.WasPressedThisFrame())
+                _pending.Buttons |= CommandButtons.Jump;
         }
 
         public PlayerCommand Consume()
         {
-            PlayerCommand command = this._pending;
-            this._pending.Buttons = CommandButtons.None;
+            PlayerCommand command = _pending;
+            _pending.Buttons = CommandButtons.None;
             return command;
         }
     }

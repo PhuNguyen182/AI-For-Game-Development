@@ -109,8 +109,14 @@ argument-hint: "<the request, in the main GD's words>"
   - **Staging:** stage only this feature's paths; another session's files stay out.
   - **Push:** never push.
   - **Next agent:** then `next step:` the next agent.
-- **Log:** each return's `log` row: `agent`, `lane`, `changed`, `verified`, `attempts` (`n/N`), `limitations` with any `Needs main GD` (tell the main GD at once).
+- **Log:** each return's `log` row: `agent`, `vendor`, `lane`, `changed`, `verified`, `attempts` (`n/N`), `limitations` with any `Needs main GD` (tell the main GD at once).
+  - **Vendor:** `<vendor>:<model>/<effort>`, default `claude`.
+  - **Quota switch:** a vendor `Blocked` (exhausted, off, unavailable) gets its own row with `attempts` `0 (quota)` (`routing.md` → Stop rule).
 - **Session:** refresh `session` at every `cp` or `log` write.
+- **Worktree step (serial):** an implementer routed to `external-worker`, or a Claude implementer in a worktree (`routing.md` → Dispatch).
+  - **Create:** `lane-worktree.ps1 -New -Base feature/<slug>` → `worktrees`.
+  - **After `Done`:** `lane-worktree.ps1 -Apply`, then this step's compile check, test run and commit as usual.
+  - **Meta files:** Unity generates the `.meta` files at that compile check; they go into the same commit.
 
 ### Lanes — only when `build_mode` is `lanes`
 1. **Stubs:** `csharp-engineer` writes the `Contracts:` stubs, the Core/DataModels asmdefs and, with the mirror, the feature's `TestsDotnet/<Feature>/` csprojs in the main checkout.
@@ -118,6 +124,7 @@ argument-hint: "<the request, in the main GD's words>"
    - **Branching:** lane A worktrees branch from that commit; lane B builds against the stubs.
 2. **Lane A tasks:** each lane A task (`Lanes:`) → `isolation: "worktree"`, dispatched in the same message as the next lane B agent.
    - **Record:** its path, branch and task → `worktrees`; `next_step` names both lanes' next steps.
+   - **External worker:** `lane-worktree.ps1 -New -Base <stub commit>` instead of `isolation`, recorded in `worktrees`; commit and merge as in step 4 of Lanes.
    - **Brief adds, Editor:** no Unity CLI or MCP call (hook `editor-lock.ps1` blocks them from a worktree).
    - **Brief adds, verification:** verify with `dotnet build` / `dotnet test` on the mirror, or the backend's own runner.
    - **Brief adds, docs:** feature docs (`README.md`, `CONTRACTS.md`) are lane B paths — lane A returns its doc entries in `Changed`, and the docs owner writes them after the merge.

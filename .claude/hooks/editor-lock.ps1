@@ -1,8 +1,10 @@
 # Cross-session Unity Editor lock in <project>/.workflow/editor.lock.
 #   acquire  PreToolUse Agent: an Editor-holding agent takes the lock; blocked if another session holds it.
-#            A worktree dispatch (/feature lane A) never touches the Editor and takes no hold.
+#            A worktree dispatch (/feature lane A: isolation worktree, or a `Worktree:` brief line naming a linked
+#            worktree of this checkout) never touches the Editor and takes no hold.
 #   check    PreToolUse Bash/PowerShell `unity ...` and mcp__unity*: blocked if another session holds it,
-#            or if the call comes from a linked worktree (lane A must not drive the main checkout's Editor);
+#            or if the call comes from a linked worktree, or aims at one through `cd <path>` or `-projectPath <path>`
+#            (lane A must not drive the main checkout's Editor);
 #            otherwise the session takes a `main` hold (its own compile checks and test runs) and refreshes the lock.
 #            PreToolUse Edit/Write into the main checkout's Assets/, Packages/, ProjectSettings/ counts as such a call.
 #            Read-only status calls always pass.
@@ -63,6 +65,30 @@ function Test-LaneWorktree([string]$path) {
     return ((Test-Path -LiteralPath $git -PathType Leaf) -and ((Get-Content -LiteralPath $git -Raw) -match 'gitdir:.*[\\/]worktrees[\\/]'))
 }
 
+# $Raw (a brief's or a command's path word) as a full path, relative to $Base, or $null. Quotes, backticks and Markdown
+# emphasis around it are dropped; Git Bash spells C:\ as /c/.
+function Resolve-LockPath([string]$Raw, [string]$Base) {
+    $p = $Raw.Trim().Trim('*', '_').Trim().Trim('`', '"', "'").Trim()
+    if (-not $p) { return $null }
+    $p = ConvertFrom-BashDrive $p ''
+    try {
+        if (-not [IO.Path]::IsPathRooted($p)) {
+            if (-not $Base -or -not [IO.Path]::IsPathRooted($Base)) { return $null }
+            $p = [IO.Path]::Combine($Base, $p)
+        }
+        return [IO.Path]::GetFullPath($p)
+    } catch { return $null }
+}
+
+# The folders a shell command points a unity call at: every `cd`/`Set-Location`/`pushd` target and `-projectPath` value.
+function Get-CommandDirs([string]$Command, [string]$Base) {
+    $word = '("[^"]*"|''[^'']*''|[^\s;&|()]+)'
+    $raw = @()
+    foreach ($m in [regex]::Matches($Command, "(?i)(?:^|[;&|(\s])(?:cd|chdir|pushd|sl|Set-Location|Push-Location)(?:\s+-(?:LiteralPath|Path))?\s+$word")) { $raw += $m.Groups[1].Value }
+    foreach ($m in [regex]::Matches($Command, "(?i)(?:^|\s)-{1,2}projectPath(?:=|\s+)$word")) { $raw += $m.Groups[1].Value }
+    foreach ($r in $raw) { $d = Resolve-LockPath $r $Base; if ($d) { $d } }
+}
+
 # First value of a property anywhere in parsed JSON (the CLI nests results differently per output format).
 function Find-Prop($obj, [string]$name) {
     if ($null -eq $obj -or $obj -is [string] -or $obj -is [ValueType]) { return $null }
@@ -101,6 +127,9 @@ switch ($Mode) {
     'acquire' {
         $agent = [string]$in.tool_input.subagent_type
         if ($Holders -notcontains $agent -or [string]$in.tool_input.isolation -eq 'worktree') { exit 0 }
+        # A Claude implementer sent into a linked worktree (routing.md -> Dispatch) works there, never in the Editor.
+        $wtLine = [regex]::Match([string]$in.tool_input.prompt, '(?im)^[\s*_>-]*Worktree[*_]*:\s*(\S.*)$')
+        if ($wtLine.Success -and (Test-LaneWorktree (Resolve-LockPath $wtLine.Groups[1].Value $root))) { exit 0 }
         if ($foreign) { Refuse }
         $holds = if ($lock -and $lock.session -eq $session) { @($lock.holds) } else { @() }
         if ($lock -and $lock.session -ne $session) { $lock = $null }
@@ -119,9 +148,14 @@ switch ($Mode) {
                 $rel.Substring($r.Length) -match '^(?i:Assets|Packages|ProjectSettings)/'
         }
         if (-not $unityCall) { exit 0 }
-        if (Test-LaneWorktree ([string]$in.cwd)) {
-            Block ('No Unity CLI or MCP call from a worktree: it would drive the main checkout''s Editor while lane B holds it. ' +
-                'Verify with dotnet build / dotnet test on the mirror (/feature step 4, Lanes).')
+        # From a linked worktree, or aimed at one by a cd target or -projectPath value.
+        $cwdIn = [string]$in.cwd
+        $dirs = @($cwdIn) + @(Get-CommandDirs ([string]$in.tool_input.command) (First (Resolve-LockPath $cwdIn '') $root))
+        foreach ($d in $dirs) {
+            if (Test-LaneWorktree $d) {
+                Block ('No Unity CLI or MCP call from or aimed at a worktree: it would drive the main checkout''s Editor while lane B holds it. ' +
+                    'Verify with dotnet build / dotnet test on the mirror (/feature step 4, Lanes).')
+            }
         }
         # Read-only status is always allowed: it is how a stale lock is confirmed before the main GD deletes it.
         $statusOnly = '^\s*(cd\s+\S+\s*&&\s*)?unity\s+(status|pipeline\s+list|command\s+editor\s+status)\b[^;&|]*$'

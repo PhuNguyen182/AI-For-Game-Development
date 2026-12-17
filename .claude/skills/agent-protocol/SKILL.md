@@ -16,6 +16,8 @@ user-invocable: false
 - **Retries:** each retry changes the cause, not the wording.
 - **Cheap fixes:** apply every cheap, sure fix now.
 - **Scope:** stay in scope. Something outside it → `Out of scope`, never fix it.
+- **Questions:** never ask mid-task: a missing input is `Blocked`, a choice is `Needs-decision`.
+- **Worktree brief:** a `Worktree:` line → every path you read, write or run in is under it, absolute; never the main checkout.
 - **Side effects:** leave none:
   - **Play Mode:** stopped.
   - **Scenes:** no unsaved scene changes.
@@ -53,4 +55,6 @@ Next: <agent or step you recommend> | none
 - **`Repro:` limit:** reproducing a bug, or a regression test that must fail first, never uses the `Repro:` line.
 - **Proven impossible:** within the brief (a budget, platform, engine or spec limit no retry can change) → `Failed` plus `Infeasible: <the limit and the evidence>`; stop spending attempts.
 - **Design flaw:** a design flaw (the spec itself is wrong) → `Needs-decision`, `Next: main-gd`.
+- **JSON form:** an external worker returns these fields as JSON per `.claude/vendors/envelope.schema.json`.
+  - **Rendered:** `dispatch-external.ps1` renders this text and appends `Vendor:`, `Model:`, `Session:`, `Events:`, `Envelope-file:`, `Next-vendor:`, `Refused:`.
 - **Implementation Note:** the `Changed` … `Fixes` fields are the Implementation Note a reviewer reads; never argue the design in it.
