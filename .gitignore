@@ -124,6 +124,8 @@ __pycache__/
 .workflow/records.db*
 .workflow/ledger.db*
 .workflow/ledger.corrupt-*.db*
+# Crashlytics dataset, reports and sample events (skill crash-triage): production data, local only.
+.workflow/crashlytics/
 
 # Signing material and credentials never enter git; the pre-commit and pre-push hooks refuse them too
 # (rule core.md -> Security). Reference a credential id or a secret store instead.
