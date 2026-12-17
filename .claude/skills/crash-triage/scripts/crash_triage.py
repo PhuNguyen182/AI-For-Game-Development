@@ -34,7 +34,7 @@ SEVERE = ("FATAL", "ANR")  # the types that can be P0, and that a regression lif
 TYPE_WEIGHT = {"FATAL": Fraction(3), "ANR": Fraction(2), "NON_FATAL": Fraction(1, 2)}
 LATEST_FACTOR = Fraction(3, 2)
 SIGNAL_FACTOR = {"REGRESSED": Fraction(3, 2), "FRESH": Fraction(13, 10)}
-TIER_PERCENT = {"P0": 25, "P1": 10, "P2": 2}  # score as a percentage of the app's top score, inclusive
+TIER_PERCENT = {"P0": 25, "P1": 10, "P2": 2}  # score as a percentage of the app's top FATAL/ANR score, inclusive
 TREND_BAND_PERCENT = 20  # users within +/- this much of the baseline is flat
 PAGE_SIZE = 100  # rows per topIssues call; the tool has no page token, so a full page is reported as capped
 DEFAULT_DAYS = 28
@@ -429,12 +429,14 @@ def build_app(data: dict, app_id: str, days: int, now: dt.datetime, fetch, basel
         in_latest = latest is not None and display_version(r["lastSeenVersion"]) == display_version(latest)
         value = score(r["users"], r["errorType"], in_latest, signals)
         issues.append(dict(r, signals=signals, inLatest=in_latest, _score=value))
-    top = max((r["_score"] for r in issues), default=Fraction(0))
+    # Non-fatals reach far more users than crashes do, so they must not set the bar that decides which crash is P0.
+    reference = [r for r in issues if r["errorType"] in SEVERE] or issues
+    top = max((r["_score"] for r in reference), default=Fraction(0))
     for r in issues:
         r["cr"] = alias_of(data, app_id, r["issueId"])
         r["tier"] = tier(r["_score"], top, r["errorType"], r["inLatest"], r["signals"])
         r["trend"] = trend(r["users"], r["errorType"], r["issueId"], baseline)
-    issues.sort(key=lambda r: (r["tier"], -r["_score"], -r["users"], r["cr"]))
+    issues.sort(key=lambda r: (r["tier"], r["errorType"] not in SEVERE, -r["_score"], -r["users"], r["cr"]))
     for r in issues:
         r["score"] = round(float(r.pop("_score")), 1)
 

@@ -261,6 +261,20 @@ class PullTests(Base):
         self.assertEqual([r["issueId"] for r in data["apps"][APP]["issues"]], [ID_B, ID_C, ID_D, ID_A])
         self.assertEqual([r["tier"] for r in data["apps"][APP]["issues"]], ["P0", "P1", "P2", "P3"])
 
+    def test_tiers_are_measured_against_the_top_fatal_or_anr(self):
+        data = self.pull([row(ID_A, 17844, error_type="NON_FATAL"), row(ID_B, 474)])
+        self.assertEqual(self.app_rows(data)[ID_B]["tier"], "P0")
+
+    def test_fatal_and_anr_rank_above_non_fatal_in_the_same_tier(self):
+        data = self.pull([row(ID_A, 17844, error_type="NON_FATAL"), row(ID_B, 474), row(ID_C, 100, last="1.0.1")])
+        issues = data["apps"][APP]["issues"]
+        self.assertEqual([(r["issueId"], r["tier"]) for r in issues], [(ID_B, "P0"), (ID_C, "P1"), (ID_A, "P1")])
+
+    def test_without_fatal_or_anr_the_top_issue_is_the_reference(self):
+        data = self.pull([row(ID_A, 1000, error_type="NON_FATAL"), row(ID_B, 1, error_type="NON_FATAL")])
+        rows = self.app_rows(data)
+        self.assertEqual((rows[ID_A]["tier"], rows[ID_B]["tier"]), ("P1", "P3"))
+
     def test_title_email_is_redacted(self):
         self.pull([row(ID_A, 5, subtitle="login failed for someone@example.com")])
         for name in ("issues.json", "report.md", "report.csv"):
