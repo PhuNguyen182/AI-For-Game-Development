@@ -549,6 +549,30 @@ git -C $fx.Main worktree add -q $pm 'main' 2>&1 | Out-Null
 $r = Invoke-LaneClean $fx @('-Worktree', $pm) 's' 'feature/x'
 Check 'VS-LANE-CLEAN-explicit main held by an explicit worktree survives it' ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $pm) -and (Test-LaneRef $fx.Main 'refs/heads/main')) $true
 
+# The folder limit holds for worktrees picked by their lane branch too.
+$fx = New-LaneFixture 'c-lane-outside'
+$outLane = Join-Path $tmp 'lane-c-lane-outside-wt'
+git -C $fx.Main worktree add -q -b 'lane/s/out-a1' $outLane $fx.Base 2>&1 | Out-Null
+Write-LaneFile $outLane 'build/secret.local' "ignored, only here`n"
+$r = Invoke-LaneClean $fx
+Check 'VS-LANE-CLEAN-explicit lane worktree outside .claude/worktrees/: exit 1, nothing removed' ($r.Code -eq 1 -and $r.Text -match '(?m)^Clean: 0 removed, 2 kept$') $true
+Check 'VS-LANE-CLEAN-explicit ... kept with the reason' ($r.Text -match '(?m)^Kept worktree: .+lane-c-lane-outside-wt \(not under .+\)$') $true
+Check 'VS-LANE-CLEAN-explicit ... worktree and ignored file survive' (Test-Path -LiteralPath (Join-Path $outLane 'build/secret.local')) $true
+Check 'VS-LANE-CLEAN-explicit ... branch survives' (($r.Text -match '(?m)^Kept branch: refs/heads/lane/s/out-a1 \(checked out at ') -and (Test-LaneRef $fx.Main 'refs/heads/lane/s/out-a1')) $true
+Remove-Item -LiteralPath $outLane -Recurse -Force
+$r = Invoke-LaneClean $fx
+Check 'VS-LANE-CLEAN-explicit ... still kept, with its branch, when its directory is gone' ($r.Code -eq 1 -and $r.Text -match '(?m)^Clean: 0 removed, 2 kept$' -and (Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 'lane/s/out-a1') $true
+$fx = New-LaneFixture 'c-lane-link'
+$linkTarget = Join-Path $tmp 'lane-c-lane-link-dir'
+New-Item -ItemType Directory -Force $linkTarget, (Join-Path $fx.Main '.claude/worktrees') | Out-Null
+$via = Join-Path $fx.Main '.claude/worktrees/via'
+New-Item -ItemType $(if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }) -Path $via -Target $linkTarget | Out-Null
+git -C $fx.Main worktree add -q -b 'lane/s/link-a1' (Join-Path $via 'wt') $fx.Base 2>&1 | Out-Null
+Write-LaneFile (Join-Path $linkTarget 'wt') 'build/secret.local' "ignored, only here`n"
+$r = Invoke-LaneClean $fx
+Check 'VS-LANE-CLEAN-explicit lane worktree behind a link: kept with its file and branch' ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+ \((goes through a link|not under) ' -and (Test-Path -LiteralPath (Join-Path $linkTarget 'wt/build/secret.local')) -and (Test-LaneRef $fx.Main 'refs/heads/lane/s/link-a1')) $true
+(Get-Item -LiteralPath $via -Force).Delete()
+
 # AC13 -DryRun
 $fx = New-LaneFixture 'c-dryrun'
 $w1 = New-LaneApplied $fx 'dr'

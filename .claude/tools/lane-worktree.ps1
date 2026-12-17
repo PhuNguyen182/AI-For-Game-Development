@@ -35,7 +35,8 @@ stray writes into the main checkout around a worktree dispatch, and clean up a s
       it is a lane/<s>/* one), lane/<s>/* branches, backup/<s>/* tags, and feature/<s> with -FeatureBranch only.
       A worktree goes when it is clean and its HEAD is in <ref> (git worktree remove), or when it is still exactly
       what -Apply recorded and one commit in <base>..<ref> holds that change at every touched path (git worktree
-      remove --force). Ignored files go with it. Never removed: the main checkout, a locked worktree, one holding the
+      remove --force). Ignored files go with it. Never removed: a worktree outside <main>/.claude/worktrees/ or reached
+      through a link, whatever its branch (its directory gone included), the main checkout, a locked worktree, one holding the
       cwd or this script, one mid merge/rebase/cherry-pick, one with a submodule or nested repository.
       A branch goes when no remaining worktree holds it and its tip is in <ref> or its worktree passed the -Apply
       proof; a tag when its commit is in <ref> or its tree is the tree of a commit there; feature/<s> when it is in
@@ -241,7 +242,7 @@ function Get-BusyBranches([string]$Root) {
     return $busy
 }
 
-# Why a -Worktree path may not be cleaned, or $null. $Full is already normalised (no ..); a junction or symlink
+# Why a worktree path (named in -Worktree or picked by its lane branch) may not be cleaned, or $null. $Full is already normalised (no ..); a junction or symlink
 # anywhere below the main checkout could lead out of .claude/worktrees/.
 function Find-WorktreePathProblem([string]$Full, [string]$Root) {
     $top = Get-NormPath $Root
@@ -331,6 +332,9 @@ function Test-Applied([string]$Root, [string]$Path, [string]$GitDir, [string]$He
 function Test-Worktree($Entry, $All, [string]$Root, [string]$Target, [string]$IntoName, [string]$LanePrefix) {
     if ($Entry.IsMain) { return New-Verdict 'keep' 'main checkout' }
     if ($Entry.Branch.StartsWith('refs/heads/lane/') -and -not $Entry.Branch.StartsWith($LanePrefix, [StringComparison]::Ordinal)) { return New-Verdict 'keep' 'lane of another slug' }
+    # Before any proof, a gone directory included: a worktree placed elsewhere is the main GD's own, whatever its branch.
+    $outside = Find-WorktreePathProblem $Entry.Path $Root
+    if ($outside) { return New-Verdict 'keep' $outside }
     if ($Entry.Locked) { return New-Verdict 'keep' 'locked' }
     foreach ($cwd in (Get-Location).ProviderPath, [Environment]::CurrentDirectory) {
         if ($cwd -and (Test-Inside $cwd $Entry.Path)) { return New-Verdict 'keep' 'holds the current directory' }
