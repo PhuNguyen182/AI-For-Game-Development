@@ -5,7 +5,9 @@
 
 The whole plan is resolved and checked before the first upload. A mapping is paired with the build it belongs
 to: for an AAB the mapping and the Crashlytics build id both come from the bundle, for an APK the mapping's
-pg_map_id must equal the id R8 wrote into the dex files. --dry-run prints the plan and starts no uploader.
+pg_map_id must equal the id R8 wrote into the dex files. A symbols zip is paired by the GNU build id of
+libil2cpp.so, which the stripped library in the build shares with the unstripped one in the zip.
+--dry-run prints the plan and starts no uploader.
 """
 import argparse
 import hashlib
@@ -14,6 +16,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,8 @@ DEX_NAME = re.compile(r"(?:[^/]+/dex/)?classes\d*\.dex")
 DEX_MAP_ID = re.compile(rb'"pg-map-id":"([0-9a-f]{7,64})"|r8-map-id-([0-9a-f]{7,64})')
 CHUNK = 1 << 20
 OVERLAP = 128
+BUILD_LIB = re.compile(r"(?:base/)?lib/(?P<abi>[^/]+)/libil2cpp\.so")
+SYMBOLS_LIB = re.compile(r"(?P<abi>[^/]+)/libil2cpp(?:\.sym)?\.so(?:\.dbg|\.sym)?")
 ABI_DIRS = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 CMD_METACHARACTERS = re.compile(r'[&|<>^%!"\r\n]')
 AUTH_FAILURE = re.compile(r"firebase login|not logged in|failed to authenticate|credentials are no longer valid", re.I)
@@ -326,6 +331,12 @@ class Build:
                 self._cache["maps"] = ids
         return self._cache["maps"]
 
+    def lib_ids(self):
+        """ABI -> GNU build id of libil2cpp.so. Empty when the build has none that can be read."""
+        if "libs" not in self._cache:
+            self._cache["libs"] = il2cpp_ids(self.path, BUILD_LIB)
+        return self._cache["libs"]
+
     def owns(self, mapping):
         """True when this build proves that the loose mapping file is its own."""
         pg_id = file_pg_id(mapping)
@@ -337,6 +348,62 @@ class Build:
     def describe(self):
         ids = sorted(self.map_ids())
         return "%s (%s)" % (self.path.name, "pg_map_id " + ", ".join(ids) if ids else "no mapping id in the build")
+
+
+def elf_build_id(data):
+    """The GNU build id in the head of an ELF file, or None. The note sits next to the program headers."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[5] != 1:
+        return None
+    try:
+        if data[4] == 2:
+            (table,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
+        else:
+            (table,), (size, count) = struct.unpack_from("<I", data, 28), struct.unpack_from("<HH", data, 42)
+        for index in range(count):
+            header = table + index * size
+            if struct.unpack_from("<I", data, header)[0] != 4:  # PT_NOTE
+                continue
+            if data[4] == 2:
+                (at,), (length,) = struct.unpack_from("<Q", data, header + 8), struct.unpack_from("<Q", data, header + 32)
+            else:
+                (at,), (length,) = struct.unpack_from("<I", data, header + 4), struct.unpack_from("<I", data, header + 16)
+            end = min(at + length, len(data))
+            while at + 12 <= end:
+                namesz, descsz, kind = struct.unpack_from("<III", data, at)
+                desc = at + 12 + (namesz + 3 & ~3)
+                if desc + descsz > len(data):
+                    break
+                if kind == 3 and namesz == 4 and data[at + 12:at + 16] == b"GNU\0" and descsz:
+                    return data[desc:desc + descsz].hex()
+                at = desc + (descsz + 3 & ~3)
+    except struct.error:
+        pass
+    return None
+
+
+def il2cpp_ids(path, pattern):
+    ids = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                m = pattern.fullmatch(info.filename)
+                if not m or m.group("abi") in ids:
+                    continue
+                with z.open(info) as stream:
+                    found = elf_build_id(stream.read(CHUNK))
+                if found:
+                    ids[m.group("abi")] = found
+    except (zipfile.BadZipFile, OSError):
+        return {}
+    return ids
+
+
+def same_binaries(build_ids, zip_ids):
+    return all(zip_ids.get(abi) == value for abi, value in build_ids.items())
+
+
+def describe_ids(ids):
+    return ", ".join("%s %s" % pair for pair in sorted(ids.items())) or "no readable build id"
 
 
 def open_zip(path):
@@ -508,6 +575,10 @@ def select_build(scan, direct, kind, tools, want_mapping):
     if kind == "build":
         return Build(direct, tools)
     builds = scan.aabs + scan.apks
+    if kind == "symbols" and builds and direct.suffix.lower() == ".zip":
+        owner = symbols_owner(direct, [Build(p, tools) for p in builds])
+        if owner:
+            return owner
     if kind == "mapping" and want_mapping and builds:
         return owner_of(direct, [Build(p, tools) for p in builds])
     for group, label in ((scan.aabs, ".aab"), (scan.apks, ".apk")):
@@ -517,6 +588,26 @@ def select_build(scan, direct, kind, tools, want_mapping):
             if not want_mapping:
                 return None
             raise NeedsChoice("Several %s files in %s; pass the path of the one you mean:%s" % (label, scan.folder, listing(group)))
+    return None
+
+
+def symbols_owner(archive, builds):
+    """The build whose libil2cpp.so this archive holds symbols for, or None when that cannot be told."""
+    zip_ids = il2cpp_ids(archive, SYMBOLS_LIB)
+    readable = [b for b in builds if b.lib_ids()]
+    if not zip_ids or not readable:
+        return None
+    owners = [b for b in readable if same_binaries(b.lib_ids(), zip_ids)]
+    for group in ([b for b in owners if b.is_aab], [b for b in owners if not b.is_aab]):
+        if len(group) == 1:
+            return group[0]
+        if len(group) > 1:
+            raise NeedsChoice("%s belongs to several builds; pass the path of the build you mean, with --symbols %s:%s"
+                              % (archive.name, archive.name, listing(b.path for b in group)))
+    if len(readable) == len(builds):
+        raise NeedsChoice("%s holds symbols of another build (%s). No build next to it has that libil2cpp.so:%s"
+                          % (archive.name, describe_ids(zip_ids),
+                             listing("%s (%s)" % (b.path.name, describe_ids(b.lib_ids())) for b in builds)))
     return None
 
 
@@ -593,7 +684,9 @@ def select_mapping(plan, scan, direct, kind, build, allow_unverified):
     plan.mapping_line = "%s (UNVERIFIED: %s; allowed by --allow-unverified-mapping)" % (loose[0].name, why)
 
 
-def select_symbols(plan, scan, direct, kind, args):
+def select_symbols(plan, scan, direct, kind, args, build):
+    note = ""
+    build_ids = build.lib_ids() if build else {}
     if args.symbols:
         chosen = Path(args.symbols).resolve()
         if not chosen.exists() or classify(chosen) not in ("symbols", "dir"):
@@ -602,6 +695,21 @@ def select_symbols(plan, scan, direct, kind, args):
         chosen = direct
     elif kind == "dir" and holds_native_libs(scan.folder):
         chosen = scan.folder
+    elif build_ids and scan.symbol_zips:
+        ids = {p: il2cpp_ids(p, SYMBOLS_LIB) for p in scan.symbol_zips}
+        matching = [p for p, found in ids.items() if found and same_binaries(build_ids, found)]
+        unreadable = [p for p, found in ids.items() if not found]
+        if matching:
+            chosen = max(matching, key=lambda p: (p.stat().st_mtime, p.name))
+        elif len(unreadable) == 1:
+            chosen = unreadable[0]
+        elif unreadable:
+            raise NeedsChoice("Several symbol archives in %s have no readable build id; pass --symbols <path>:%s"
+                              % (scan.folder, listing(unreadable)))
+        else:
+            raise NeedsChoice("No symbol archive in %s belongs to %s (%s):%s\nRebuild with debug symbols on, or pass --only mapping."
+                              % (scan.folder, build.path.name, describe_ids(build_ids),
+                                 listing("%s (%s)" % (p.name, describe_ids(found)) for p, found in ids.items())))
     elif len(scan.symbol_zips) == 1:
         chosen = scan.symbol_zips[0]
     elif len(scan.symbol_zips) > 1:
@@ -609,9 +717,18 @@ def select_symbols(plan, scan, direct, kind, args):
                           % (scan.folder, listing(scan.symbol_zips)))
     else:
         return
+    if build_ids and chosen.is_file() and chosen.suffix.lower() == ".zip":
+        found = il2cpp_ids(chosen, SYMBOLS_LIB)
+        if not found:
+            note = "  UNVERIFIED: no readable libil2cpp.so build id in the archive"
+        elif same_binaries(build_ids, found):
+            note = "  build id match with %s: %s" % (build.path.name, describe_ids(found))
+        else:
+            raise NeedsChoice("%s holds symbols of another build (%s); %s has %s"
+                              % (chosen.name, describe_ids(found), build.path.name, describe_ids(build_ids)))
     plan.symbols = [chosen]
     size = " (%.1f MB)" % (chosen.stat().st_size / 1e6) if chosen.is_file() else " (folder of native libraries)"
-    plan.symbols_line = chosen.name + size
+    plan.symbols_line = chosen.name + size + note
 
 
 def nothing_here(folder):
@@ -659,7 +776,7 @@ def resolve(args, system):
     if args.only == "mapping":
         plan.symbols_line = "skipped (--only mapping)"
     else:
-        select_symbols(plan, scan, direct, kind, args)
+        select_symbols(plan, scan, direct, kind, args, build)
     if not plan.mapping_path and not plan.symbols:
         detail = " %s embeds no mapping." % build.path.name if build else ""
         raise NotFound("No symbol file or mapping file in %s%s.%s Nothing uploaded."
@@ -762,10 +879,15 @@ def commands_for(plan, args, system, work):
     return commands
 
 
+def upload_id(plan):
+    # The upload endpoint answers 400 to a dashed UUID.
+    return plan.build_id.replace("-", "")
+
+
 def resource_xml(plan):
     # Both values passed ID_SHAPE or come from ID_NAMES, so nothing here needs escaping.
     names = dict.fromkeys((FIREBASE_ID_NAME, plan.id_name))
-    rows = "".join('  <string name="%s" translatable="false">%s</string>\n' % (n, plan.build_id) for n in names)
+    rows = "".join('  <string name="%s" translatable="false">%s</string>\n' % (n, upload_id(plan)) for n in names)
     return '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n%s</resources>\n' % rows
 
 
@@ -802,7 +924,7 @@ def render(plan, commands, system, dry_run):
         system.say("  temp files, deleted afterwards:")
         system.say("    mapping.txt  = %s" % source)
         names = dict.fromkeys((FIREBASE_ID_NAME, plan.id_name))
-        system.say("    resource.xml = %s" % "; ".join("%s=%s" % (n, plan.build_id) for n in names))
+        system.say("    resource.xml = %s" % "; ".join("%s=%s" % (n, upload_id(plan)) for n in names))
 
 
 def child_env(system, java):
