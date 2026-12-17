@@ -22,7 +22,12 @@ $env:DISP_SHIM_OUT = $dispShim
 Remove-Item Env:DISP_SHIM_SRC, Env:DISP_SHIM_OUT -ErrorAction SilentlyContinue
 Check 'VS-DISP fake codex shim builds' (Test-Path -LiteralPath $dispShim) $true
 if (-not (Test-Path -LiteralPath $dispShim)) { return }
-[IO.File]::WriteAllLines("$dispShim.target", @($shell, $dispFake))
+# Store pwsh (7.7.1+): an unpackaged exe started under the fake USERPROFILE gets "Access is denied" on the package
+# path, but the App Execution Alias still starts it.
+$dispShell = $shell
+$dispAlias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+if ($shell -match '\\WindowsApps\\Microsoft\.PowerShell_' -and (Test-Path -LiteralPath $dispAlias)) { $dispShell = $dispAlias }
+[IO.File]::WriteAllLines("$dispShim.target", @($dispShell, $dispFake))
 
 $dispHome = Join-Path $tmp 'disp-home'
 New-Item -ItemType Directory -Force $dispHome | Out-Null
@@ -31,7 +36,7 @@ New-Item -ItemType Directory -Force $dispHome | Out-Null
 $dispDotnetDir = Join-Path $tmp 'disp-dotnet'
 New-Item -ItemType Directory -Force $dispDotnetDir | Out-Null
 Copy-Item -LiteralPath $dispShim -Destination (Join-Path $dispDotnetDir 'dotnet.exe')
-[IO.File]::WriteAllLines((Join-Path $dispDotnetDir 'dotnet.exe.target'), @($shell, $dispFake))
+[IO.File]::WriteAllLines((Join-Path $dispDotnetDir 'dotnet.exe.target'), @($dispShell, $dispFake))
 $dispDotnetPath = $dispDotnetDir + [IO.Path]::PathSeparator + $env:PATH
 
 function Write-DispFile([string]$Root, [string]$Rel, [string]$Text) {
