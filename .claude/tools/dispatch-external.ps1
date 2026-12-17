@@ -57,8 +57,9 @@ agent-protocol text envelope. Also sets and prints vendor state, and resolves th
   input. stdout carries only the envelope (secret-scanned) or the mode's own lines; diagnostics go to stderr.
 
   Run folder: <main>/.workflow/evidence/<slug | bug-<n> | adhoc>/attempt-<n>/<role>-codex-<runId>/ holding
-  context.json, events.jsonl, stderr.txt, result.json, exit.json, partial.patch, test.log, envelope.txt.
-  <main>/.workflow/runs/<runId> holds the run folder's path.
+  context.json, events.jsonl, stderr.txt, result.json, exit.json, partial.patch, test.log, test-sandbox.log,
+  envelope.txt. <main>/.workflow/runs/<runId> holds the run folder's path; <runId>.post.lock beside it is the
+  post-check lock.
 
 .NOTES
 Outcome precedence (first match wins): 1 codex off/exhausted/unavailable before start; 2 pre-start refusal (AC17,
@@ -1355,17 +1356,35 @@ function Invoke-TestRerun($Ctx, [string]$RunDir, $Codex) {
 
 # True when a worker Partial has one open item only: the Test-command it could not start inside the sandbox
 # (worker-rules.md: a `not_verified` entry starting `Test-command blocked by the sandbox:`; or, from an older worker,
-# one naming the Test-command or its tests with a start failure). Every `verified` fail must be that same start
-# failure, and infeasible and needs_main_gd must be none. The dispatcher's re-run then gives the verdict.
+# one naming the Test-command's exe or full argv text with a start failure). Every `not_verified` entry must be that
+# item and every `verified` fail that same start failure; `limitations`, `infeasible` and `needs_main_gd` must be
+# empty or none. The summary is not read. The dispatcher's re-run then gives the verdict.
 function Test-SandboxOnlyPartial($Result, $Ctx) {
     if ([string]$Result.status -ne 'Partial' -or -not $Ctx.testArgv) { return $false }
-    foreach ($f in 'infeasible', 'needs_main_gd') { $v = ([string]$Result[$f]).Trim(); if ($v -and $v -ne 'none') { return $false } }
-    $exeName = [regex]::Escape([IO.Path]::GetFileNameWithoutExtension([string]@($Ctx.testArgv)[0]))
+    $isNone = { param($t) $s = ([string]$t).Trim(); (-not $s) -or $s -eq 'none' }
+    foreach ($f in 'infeasible', 'needs_main_gd') { if (-not (& $isNone $Result[$f])) { return $false } }
+    # Any limitation is an open item of its own.
+    foreach ($x in @($Result.limitations)) { if (-not (& $isNone $x)) { return $false } }
+    # An entry is the blocked Test-command when it starts with the worker-rules.md marker, or (older workers) names the
+    # Test-command's exe or its full argv text together with a start failure. Wording that names neither does not count.
+    $argv = @($Ctx.testArgv | ForEach-Object { [string]$_ })
+    $exeRx = '(?i)(?<![\w.-])' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($argv[0])) + '(?:\.exe)?(?![\w-])'
+    $fullText = $argv -join ' '
     $cause = '(?i)sandbox|testhost|loopback|socket|access (?:is )?denied|permission denied|could not (?:launch|start|run|access)|cannot (?:launch|start|run|access)|failed to (?:launch|start)|did not start|not start'
-    $names = "(?i)Test-command|\btests?\b|\bsuite\b|\b$exeName\b"
-    $isBlocked = { param($t) ([string]$t -match '(?i)^\s*Test-command blocked by the sandbox\b') -or (([string]$t -match $names) -and ([string]$t -match $cause)) }
+    $isBlocked = {
+        param($t)
+        $s = [string]$t
+        if ($s -match '(?i)^\s*Test-command blocked by the sandbox:') { return $true }
+        $named = ($s -match $exeRx) -or $s.IndexOf($fullText, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        return ($named -and $s -match $cause)
+    }
     $hit = $false
-    foreach ($x in @($Result.not_verified)) { if (& $isBlocked $x) { $hit = $true } }
+    # Every not_verified entry must be that blocked Test-command: any other entry is another open item.
+    foreach ($x in @($Result.not_verified)) {
+        if (& $isNone $x) { continue }
+        if (& $isBlocked $x) { $hit = $true } else { return $false }
+    }
+    # Every verified fail must be that same start failure.
     foreach ($v in @($Result.verified)) {
         $res = [string]$v.result
         if ($res -notmatch '(?i)^\s*fail') { continue }
@@ -1625,12 +1644,16 @@ function Get-RunEnvelope([string]$RunDir) {
 }
 
 # Waits for the run, then post-checks it once (post.lock) and prints its envelope. Never returns.
-function Complete-Run([string]$RunDir, [string]$RunId, [int]$WaitSec) {
+# post.lock lives at <main>/.workflow/runs/<runId>.post.lock (ignored there; not the evidence folder, where a lock
+# file left by a non-Windows run would show as untracked). Get-LiveRuns skips it: it is not a bare run id.
+function Complete-Run([string]$Main, [string]$RunDir, [string]$RunId, [int]$WaitSec) {
     $envFile = Join-Path $RunDir 'envelope.txt'
     if (Test-Path -LiteralPath $envFile) { [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
     $deadline = [DateTime]::UtcNow.AddSeconds($WaitSec)
     if (-not (Wait-RunDone $RunDir $WaitSec)) { [Console]::Out.WriteLine("Running: $RunId"); exit 3 }
-    $lock = Join-Path $RunDir 'post.lock'
+    $runs = Join-Path $Main '.workflow/runs'
+    New-Item -ItemType Directory -Force $runs | Out-Null
+    $lock = Join-Path $runs "$RunId.post.lock"
     while ($true) {
         if (Test-Path -LiteralPath $envFile) { [Console]::Out.Write([IO.File]::ReadAllText($envFile, $script:Utf8)); exit 0 }
         $script:PostLock = Open-LockFile $lock
@@ -2057,7 +2080,7 @@ function Invoke-BriefMode([int]$WaitSec) {
         Start-Runner $runDir
     }
     finally { Exit-FileLock $dlock }
-    Complete-Run $runDir $runId $WaitSec
+    Complete-Run $main $runDir $runId $WaitSec
 }
 
 function Invoke-AttachMode([int]$WaitSec) {
@@ -2071,7 +2094,7 @@ function Invoke-AttachMode([int]$WaitSec) {
     if (-not (Test-Path -LiteralPath (Join-Path $runDir 'context.json') -PathType Leaf) -or -not ((ConvertTo-NormPath $runDir) + '/').StartsWith($evRoot, [StringComparison]::OrdinalIgnoreCase)) {
         Stop-Usage "run $Attach points outside $evRoot or to a folder with no context.json"
     }
-    Complete-Run $runDir $Attach $WaitSec
+    Complete-Run $main $runDir $Attach $WaitSec
 }
 
 function Invoke-SetStatusMode {

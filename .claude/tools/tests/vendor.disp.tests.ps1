@@ -338,6 +338,18 @@ $r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ 
     FAKE_CODEX_ENVELOPE = (& $partialEnv @{ not_verified = @('The suite did not start: Windows denied access to the dotnet launcher.'); verified = @(@{ check = 'Suite'; result = 'fail - `dotnet test` could not launch inside the sandbox' }) })
 }
 Check 'VS-DISP-RERUN-PARTIAL legacy shape (verified fail = launch failure) -> Done' (Get-DispField $r.Text 'Status') 'Done'
+# No upgrade unless the blocked Test-command is the only open item: another not_verified entry, any limitation, or
+# loose wording that names neither the marker nor the Test-command's exe each keep the Partial (no re-run).
+foreach ($c in @(
+        @{ Name = 'second-entry'; Set = @{ not_verified = @($sbNote, 'AC3 not implemented: the armor cap rule is missing') } },
+        @{ Name = 'limitation'; Set = @{ limitations = @('the armor cap is not handled yet') } },
+        @{ Name = 'loose-wording'; Set = @{ not_verified = @('tests could not start in sandbox') } })) {
+    $wt = New-DispWt $std "rerun-partial-$($c.Name)"
+    $rec = New-DispRec "rerun-partial-$($c.Name)"
+    $r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ FAKE_CODEX_RECORD = $rec; PATH = $dispDotnetPath; FAKE_CODEX_FILES = (& $coreFile); FAKE_CODEX_ENVELOPE = (& $partialEnv $c.Set) }
+    $tests = @(Get-DispRecords $rec 'dotnet' | Where-Object { [string]$_.Argv[0] -eq 'test' }).Count
+    Check "VS-DISP-RERUN-PARTIAL-$($c.Name) stays Partial, no upgrade line, no re-run" "$(Get-DispField $r.Text 'Status')|$($r.Text.Contains('Partial -> Done'))|$($r.Text -match 'dispatcher test re-run skipped: worker status Partial')|$tests" 'Partial|False|True|0'
+}
 # A real failure on the host keeps it Partial.
 $wt = New-DispWt $std 'rerun-partial-fail'
 $r = Invoke-DispRun $std $wt @{ 'Test-command' = '["dotnet","test"]' } $null @{ PATH = $dispDotnetPath; FAKE_DOTNET_EXIT = '1'; FAKE_CODEX_ENVELOPE = (& $partialEnv @{}); FAKE_CODEX_FILES = (& $coreFile) }
@@ -715,6 +727,8 @@ $rec = New-DispRec 'par'
 $r1 = Invoke-DispRun $par $wt1 $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_SLEEP = '10' } '0'
 $rid = [regex]::Match($r1.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
 Check 'VS-DISP-PARALLEL first run is live (exit 3)' $r1.Code 3
+# Leftover post-check lock files in .workflow/runs (a non-Windows run keeps them) are never counted as live runs.
+foreach ($n in "$rid.post.lock", '20200101T000000-abcdef.post.lock') { Write-DispFile $par.Main ".workflow/runs/$n" '' }
 $r2 = Invoke-DispRun $par $wt2 $null $null @{ FAKE_CODEX_RECORD = $rec }
 Check 'VS-DISP-PARALLEL second run: Blocked' (Get-DispField $r2.Text 'Status') 'Blocked'
 Check 'VS-DISP-PARALLEL Summary: vendor busy' (Get-DispField $r2.Text 'Summary') 'vendor busy: 1 codex run(s) live (max_parallel 1)'
@@ -734,9 +748,19 @@ $r = Invoke-DispRun $std $wt $null $null @{ FAKE_CODEX_SLEEP = '6' } '1'
 $rid = [regex]::Match($r.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
 Check 'VS-DISP-ATTACH exit 3 while running' $r.Code 3
 Check 'VS-DISP-ATTACH prints Running: <runId>' ($rid -match '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') $true
+# The post-check lock is <main>/.workflow/runs/<runId>.post.lock: while another holder has it, -Attach waits, then
+# prints Running again; released, the post-check runs. Nothing is left in the run folder or in runs/.
+$postLock = Join-Path $std.Main ".workflow/runs/$rid.post.lock"
+$heldPost = [IO.FileStream]::new($postLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+try {
+    $rh = Invoke-Disp $std.Main @('-Attach', $rid, '-MaxWaitSec', '15') $null
+    Check 'VS-DISP-ATTACH post.lock held in .workflow/runs: Running again (exit 3)' "$($rh.Code)|$($rh.Text.Trim())" "3|Running: $rid"
+}
+finally { $heldPost.Dispose() }
 $r2 = Invoke-Disp $std.Main @('-Attach', $rid, '-MaxWaitSec', '90') $null
 Check 'VS-DISP-ATTACH -Attach returns the envelope (exit 0)' $r2.Code 0
 Check 'VS-DISP-ATTACH Status: Done' (Get-DispField $r2.Text 'Status') 'Done'
+Check 'VS-DISP-ATTACH no post.lock left (runs/ or the run folder)' "$(Test-Path -LiteralPath $postLock)|$(Test-Path -LiteralPath (Join-Path (Get-DispRunDir $r2.Text) 'post.lock'))" 'False|False'
 $r3 = Invoke-Disp $std.Main @('-Attach', $rid, '-MaxWaitSec', '5') $null
 Check 'VS-DISP-ATTACH a second -Attach prints the same envelope' ($r3.Text -eq $r2.Text) $true
 Check 'VS-DISP-ATTACH unknown run id is a usage error (64)' (Invoke-Disp $std.Main @('-Attach', '20200101T000000-abcdef') $null).Code 64
