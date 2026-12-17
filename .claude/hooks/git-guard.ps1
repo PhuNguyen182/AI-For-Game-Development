@@ -7,6 +7,8 @@
 #   --output                            writes an arbitrary file from diff/log/show
 #   --upload-pack, --receive-pack, --exec  name a program to run (ls-remote, fetch, pull, clone, archive)
 #   -c alias.*, -c core.sshCommand ..., GIT_CONFIG_*  config the hooks cannot read, or that runs a program
+# Also `lane-worktree.ps1 -Clean` (settings.json sends it here): its allow rule names the script by a relative path, so
+# outside the project root it would run that directory's unreviewed copy without a prompt.
 # Best effort: a command that hides git behind a variable or $(...) is not seen. The rule in the agent still holds.
 . "$PSScriptRoot/common.ps1"
 # Fail closed: an unexpected error must block the git call, not let it through unchecked.
@@ -19,6 +21,15 @@ $cwd = [string](First $in.cwd (Get-Location).Path)
 # True when a long option the call carries is $Name or a prefix of it at least $Min characters long.
 function Test-Long([string[]]$Longs, [string]$Name, [int]$Min) {
     return [bool]($Longs | Where-Object { $_.Length -ge $Min -and $Name.StartsWith($_) })
+}
+
+$command = [string]$in.tool_input.command
+if ($command -match '(?i)\s-f\w*\s+["'']?[^\s"'']*lane-worktree\.ps1["'']?\s(?:[^\r\n;|&]*\s)?-cl') {
+    $root = [string]$env:CLAUDE_PROJECT_DIR
+    $atRoot = $root -and [string]::Equals([IO.Path]::GetFullPath($cwd).TrimEnd('\', '/'), [IO.Path]::GetFullPath($root).TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+    if (-not $atRoot -or $command -match '(?i)(?:^|[;&|({\n]\s*)(?:cd|chdir|pushd|sl|Set-Location|Push-Location)\s|\s-wo?r?k') {
+        Block 'Blocked: lane-worktree.ps1 -Clean runs from the project root only (CLAUDE_PROJECT_DIR), with no cd in the command: elsewhere the relative path names an unreviewed copy of the script.'
+    }
 }
 
 foreach ($g in (Get-GitCalls ([string]$in.tool_input.command) $cwd)) {

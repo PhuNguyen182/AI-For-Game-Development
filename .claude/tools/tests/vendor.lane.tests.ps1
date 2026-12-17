@@ -318,6 +318,23 @@ Remove-Item -LiteralPath (Join-Path $w.Path 'extra.txt')
 $r = Invoke-LaneClean $fx
 Check 'VS-LANE-CLEAN-edited a commit after -Apply, disk reverted: kept' ($r.Code -eq 1 -and $r.Text -match 'changed since -Apply: new commits' -and (Test-LaneRef $fx.Main 'refs/heads/lane/s/ed-a1')) $true
 
+# Commits after -Apply whose net tree is the recorded one: C1's content would exist nowhere else.
+$fx = New-LaneFixture 'c-revert'
+$w = New-LaneApplied $fx 'rv'
+Save-LaneMain $fx
+git -C $w.Path add -A 2>&1 | Out-Null
+git -C $w.Path commit -q -m 'the recorded tree' 2>&1 | Out-Null
+$recTree = (Get-LaneGit $w.Path @('rev-parse', 'HEAD^{tree}')).Trim()
+[void](Add-LaneCommit $w.Path 'c1.txt' "only in C1`n")
+git -C $w.Path rm -q -- c1.txt 2>&1 | Out-Null
+git -C $w.Path commit -q -m 'C2 reverts C1' 2>&1 | Out-Null
+Check 'VS-LANE-CLEAN-edited fixture: the net tree equals the recorded one' ((Get-LaneGit $w.Path @('rev-parse', 'HEAD^{tree}')).Trim()) $recTree
+$r = Invoke-LaneClean $fx
+Check 'VS-LANE-CLEAN-edited a commit and its revert after -Apply: kept' ($r.Code -eq 1 -and $r.Text -match 'changed since -Apply: new commits' -and (Test-Path -LiteralPath $w.Path) -and (Test-LaneRef $fx.Main 'refs/heads/lane/s/rv-a1')) $true
+git -C $w.Path reset -q --soft 'HEAD~2' 2>&1 | Out-Null
+$r = Invoke-LaneClean $fx
+Check 'VS-LANE-CLEAN-edited only the recorded tree committed after -Apply: removed' ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $w.Path)) $true
+
 # AC5 dirty, no record
 $fx = New-LaneFixture 'c-dirty'
 $w1 = New-LaneWorktree $fx 'd1'
@@ -341,9 +358,11 @@ $w = New-LaneWorktree $fx 'ne'
 [void](New-Repo (Join-Path $w.Path 'vendored'))
 [void](Add-LaneCommit (Join-Path $w.Path 'vendored') 'x.txt' "nested`n")
 $a = Invoke-LaneTool @('-Apply', '-Worktree', $w.Path, '-Base', $w.Sha)
-if ($a.Code -eq 0) { Save-LaneMain $fx }
+Check 'VS-LANE-CLEAN-dirty nested repository: fixture -Apply exit 0' $a.Code 0
+Save-LaneMain $fx
 $r = Invoke-LaneClean $fx
 Check 'VS-LANE-CLEAN-dirty nested repository: kept' ($r.Code -eq 1 -and (Test-Path -LiteralPath (Join-Path $w.Path 'vendored/x.txt'))) $true
+Check 'VS-LANE-CLEAN-dirty nested repository: the reason' ($r.Text -match '(?m)^Kept worktree: .+ \(has a submodule or nested repository\)$') $true
 
 # AC6 unmerged
 $fx = New-LaneFixture 'c-unmerged'
@@ -458,6 +477,18 @@ git -C $fx.Main merge -q --no-ff -m 'merge feature' 'feature/s' 2>&1 | Out-Null
 $r = Invoke-LaneClean $fx @('-FeatureBranch')
 Check 'VS-LANE-CLEAN-feature deleted once merged' ($r.Code -eq 0 -and -not (Test-LaneRef $fx.Main 'refs/heads/feature/s')) $true
 
+# The -Apply proof never frees feature/<s>: only ancestry does.
+$fx = New-LaneFixture 'c-feature-applied'
+$fwt = Join-Path $fx.Main '.claude/worktrees/feature-applied'
+git -C $fx.Main worktree add -q -b 'feature/s' $fwt $fx.Base 2>&1 | Out-Null
+$tip = Add-LaneCommit $fwt 'fw.txt' "unmerged feature commit`n"
+$a = Invoke-LaneTool @('-Apply', '-Worktree', $fwt, '-Base', $fx.Base)
+Check 'VS-LANE-CLEAN-feature applied fixture: -Apply exit 0' $a.Code 0
+Save-LaneMain $fx
+$r = Invoke-LaneClean $fx @('-FeatureBranch', '-Worktree', $fwt)
+Check 'VS-LANE-CLEAN-feature applied worktree goes' (($r.Text -match 'proof: applied') -and -not (Test-Path -LiteralPath $fwt)) $true
+Check 'VS-LANE-CLEAN-feature unmerged feature/s survives its applied worktree' ($r.Code -eq 1 -and $r.Text -match "refs/heads/feature/s \(tip $($tip.Substring(0, 12)) is not proven in main\)" -and (Get-LaneGit $fx.Main @('rev-parse', 'refs/heads/feature/s')).Trim() -eq $tip) $true
+
 # AC11 (after CP2): uncommitted in the main checkout is no proof; the commit is.
 $fx = New-LaneFixture 'c-commit'
 $w = New-LaneApplied $fx 'fix'
@@ -480,12 +511,36 @@ git -C $fx.Main worktree add -q -b 'lane/zz/t-a1' $p3 $fx.Base 2>&1 | Out-Null
 Write-LaneFile $p2 'wip.txt' "unfinished`n"
 $r = Invoke-LaneClean $fx @('-Worktree', "$p1;$p2;$p3")
 Check 'VS-LANE-CLEAN-explicit exit 1' $r.Code 1
-Check 'VS-LANE-CLEAN-explicit proven one removed with its branch' ((Test-Path -LiteralPath $p1) -or (Test-LaneRef $fx.Main 'refs/heads/agent-one')) $false
+Check 'VS-LANE-CLEAN-explicit proven one removed' (Test-Path -LiteralPath $p1) $false
+Check 'VS-LANE-CLEAN-explicit its non-lane branch survives, merged or not' ((Test-LaneRef $fx.Main 'refs/heads/agent-one') -and $r.Text -notmatch 'agent-one \(') $true
 Check 'VS-LANE-CLEAN-explicit dirty one kept with its branch' ((Test-Path -LiteralPath (Join-Path $p2 'wip.txt')) -and (Test-LaneRef $fx.Main 'refs/heads/agent-two')) $true
 Check "VS-LANE-CLEAN-explicit another slug's lane kept" (($r.Text -match 'agent-3 \(lane of another slug\)') -and (Test-Path -LiteralPath $p3) -and (Test-LaneRef $fx.Main 'refs/heads/lane/zz/t-a1')) $true
 Check 'VS-LANE-CLEAN-explicit the main checkout is a usage error (64)' (Invoke-LaneClean $fx @('-Worktree', $fx.Main)).Code 64
 Check 'VS-LANE-CLEAN-explicit a plain directory is a usage error (64)' (Invoke-LaneClean $fx @('-Worktree', $tmp)).Code 64
 Check 'VS-LANE-CLEAN-explicit a subdirectory of a worktree is a usage error (64)' (Invoke-LaneClean $fx @('-Worktree', (Join-Path $p2 '.claude'))).Code 64
+# Only <main>/.claude/worktrees/ is in reach of -Worktree.
+$outside = Join-Path $tmp 'lane-c-explicit-outside'
+git -C $fx.Main worktree add -q -b 'mine' $outside $fx.Base 2>&1 | Out-Null
+Write-LaneFile $outside 'build/secret.local' "ignored, only here`n"
+$r = Invoke-LaneClean $fx @('-Worktree', $outside)
+Check 'VS-LANE-CLEAN-explicit a clean merged worktree outside .claude/worktrees/ is a usage error (64)' $r.Code 64
+Check 'VS-LANE-CLEAN-explicit ... it, its ignored file and its branch survive' ((Test-Path -LiteralPath (Join-Path $outside 'build/secret.local')) -and (Test-LaneRef $fx.Main 'refs/heads/mine')) $true
+$dotdot = Join-Path $fx.Main '.claude/worktrees/../../../lane-c-explicit-outside'
+Check 'VS-LANE-CLEAN-explicit .. out of .claude/worktrees/ is a usage error (64)' (Invoke-LaneClean $fx @('-Worktree', $dotdot)).Code 64
+$link = Join-Path $fx.Main '.claude/worktrees/link-out'
+New-Item -ItemType $(if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }) -Path $link -Target $outside | Out-Null
+$r = Invoke-LaneClean $fx @('-Worktree', $link)
+Check 'VS-LANE-CLEAN-explicit a link out of .claude/worktrees/ is a usage error (64)' ($r.Code -eq 64 -and $r.Text -match 'goes through a link') $true
+Check 'VS-LANE-CLEAN-explicit ... and the target survives' (Test-Path -LiteralPath (Join-Path $outside 'build/secret.local')) $true
+(Get-Item -LiteralPath $link -Force).Delete()
+# A worktree registered outside, its directory later swapped for nothing under a linked parent, stays out of reach.
+$realDir = Join-Path $tmp 'lane-c-explicit-realdir'
+New-Item -ItemType Directory -Force $realDir | Out-Null
+$linkParent = Join-Path $fx.Main '.claude/worktrees/via'
+New-Item -ItemType $(if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }) -Path $linkParent -Target $realDir | Out-Null
+$r = Invoke-LaneClean $fx @('-Worktree', (Join-Path $linkParent 'wt'))
+Check 'VS-LANE-CLEAN-explicit a linked parent directory is a usage error (64)' ($r.Code -eq 64 -and $r.Text -match 'goes through a link') $true
+(Get-Item -LiteralPath $linkParent -Force).Delete()
 # `main` held by an explicit worktree is never deleted, even as an ancestor of -Into.
 $fx = New-LaneFixture 'c-explicit-main'
 git -C $fx.Main switch -q -c 'feature/x' 2>&1 | Out-Null

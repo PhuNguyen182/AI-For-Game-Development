@@ -363,6 +363,22 @@
           },
           {
             "type": "command",
+            "if": "Bash(*lane-worktree.ps1*)",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.ps1\"; exit $LASTEXITCODE",
+            "timeout": 15,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "if": "PowerShell(*lane-worktree.ps1*)",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.ps1\"; exit $LASTEXITCODE",
+            "timeout": 15,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
             "if": "Bash(*git*push*)",
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/pre-push.ps1\"; exit $LASTEXITCODE",

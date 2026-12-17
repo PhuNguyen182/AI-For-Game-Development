@@ -133,7 +133,7 @@ argument-hint: "<the request, in the main GD's words>"
 4. **Merge once, after lane B's last agent, in this order:**
    - **Worktree commits:** commit each worktree on its branch (`git-commit`).
    - **Merge:** `git-expert` merges into `feature/<slug>` with the Editor closed (`Needs main GD: close the Editor`).
-   - **Clean:** `-Clean` as in the serial worktree step; an `isolation` worktree's path goes in `-Worktree "<p1>;<p2>"`.
+   - **Clean:** `-Clean` as in the serial worktree step; an `isolation` worktree's path goes in `-Worktree "<p1>;<p2>"` (`-Clean` refuses a path outside the framework's worktrees folder); its branch is not `lane/<slug>/*` and stays → `git-expert` `branch -d`.
    - **Reopen:** `Needs main GD: reopen the Editor`, wait for the import.
    - **After the import:** compile check → commit the `.meta` files Unity generated.
    - **Test comparison:** the Edit Mode run compared with the mirror run (`core-tests-without-unity` step 7) and every `pending merge` test.

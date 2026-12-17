@@ -192,14 +192,15 @@ nothing: run it after the commit or merge, and only while no dispatch of the slu
 
 | Item | Removed when |
 |---|---|
-| Worktree on `lane/<s>/*`, or named in `-Worktree "<p1>;<p2>"` | clean and its HEAD is in `<branch>`; or unchanged since `-Apply` and one commit in `<branch>` holds the applied change at every touched path (`worktree remove --force`). Ignored files go with it. |
-| Branch `lane/<s>/*` | no remaining worktree holds it, and its tip is in `<branch>` or its worktree passed the `-Apply` proof |
+| Worktree on `lane/<s>/*`, or named in `-Worktree "<p1>;<p2>"` (only under `.claude/worktrees/`, no link on the way, else exit 64) | clean and its HEAD is in `<branch>`; or unchanged since `-Apply` and one commit in `<branch>` holds the applied change at every touched path (`worktree remove --force`). Ignored files go with it. |
+| Branch `lane/<s>/*` (the branch of a `-Worktree` path only if it is one of these) | no remaining worktree holds it, and its tip is in `<branch>` or its worktree passed the `-Apply` proof |
 | Tag `backup/<s>/*` | its commit is in `<branch>`, or its tree is the tree of a commit there |
 | Branch `feature/<s>` (only with `-FeatureBranch`) | it is in `<branch>`, is not `<branch>` and is not checked out |
 
 Everything else is kept with a reason (exit 1), including a locked worktree, one holding the cwd, one mid-merge or
 mid-rebase, one with a nested repository, and any item whose check fails. `backup/*` tags without a slug are listed,
-never deleted.
+never deleted. `git-guard.ps1` blocks a `-Clean` call whose cwd is not the project root: the allow rule names the script
+by a relative path.
 
 ## 7. Routing and failover
 

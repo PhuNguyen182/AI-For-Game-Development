@@ -542,6 +542,34 @@ try {
         Check "git-guard allows: $ok" (Guarded $ok) 0
     }
 
+    # git-guard: `lane-worktree.ps1 -Clean` only from the project root; settings.json sends the command here
+    $cleanRoot = Join-Path $tmp 'CleanRoot'
+    $cleanWt = Join-Path $cleanRoot '.claude/worktrees/s-t-a1'
+    New-Item -ItemType Directory -Force $cleanWt | Out-Null
+    $cleanCmd = 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean -Slug s -Into main'
+    $projectDirBefore = $env:CLAUDE_PROJECT_DIR
+    $env:CLAUDE_PROJECT_DIR = $cleanRoot
+    try {
+        foreach ($tool in 'Bash', 'PowerShell') {
+            function GuardedAt([string]$Dir, [string]$Command) { (Invoke-Hook 'git-guard.ps1' @{ tool_name = $tool; cwd = $Dir; tool_input = @{ command = $Command } }).Code }
+            Check "git-guard, ${tool}: -Clean from a worktree cwd is blocked" (GuardedAt $cleanWt $cleanCmd) 2
+            Check "git-guard, ${tool}: -Clean from a subdirectory of the root is blocked" (GuardedAt (Join-Path $cleanRoot '.claude') $cleanCmd) 2
+            Check "git-guard, ${tool}: -Clean behind a cd into a worktree is blocked" (GuardedAt $cleanRoot "cd .claude/worktrees/s-t-a1 && $cleanCmd") 2
+            Check "git-guard, ${tool}: -Clean after other options from a worktree cwd is blocked" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Slug s -Into main -Clean') 2
+            Check "git-guard, ${tool}: -Clean from the project root is allowed" (GuardedAt $cleanRoot $cleanCmd) 0
+            Check "git-guard, ${tool}: -Clean from the project root, trailing slash, is allowed" (GuardedAt "$cleanRoot/" $cleanCmd) 0
+            Check "git-guard, ${tool}: -New from a worktree cwd is not this rule's" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -New -Slug s -Task t -Attempt 1 -Base HEAD') 0
+        }
+        Remove-Item Env:CLAUDE_PROJECT_DIR
+        Check 'git-guard: -Clean with no CLAUDE_PROJECT_DIR is blocked' (Invoke-Hook 'git-guard.ps1' @{ tool_name = 'Bash'; cwd = $cleanRoot; tool_input = @{ command = $cleanCmd } }).Code 2
+    } finally {
+        if ($null -ne $projectDirBefore) { $env:CLAUDE_PROJECT_DIR = $projectDirBefore } else { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue }
+    }
+    $guardRules = @((Get-Content (Join-Path $hooks '../settings.json') -Raw | ConvertFrom-Json).hooks.PreToolUse | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -match 'git-guard\.ps1' } | ForEach-Object { [string]$_.if })
+    foreach ($tool in 'Bash', 'PowerShell') {
+        Check "settings.json sends a $tool lane-worktree.ps1 call to git-guard" ($guardRules -ccontains "$tool(*lane-worktree.ps1*)") $true
+    }
+
     # pre-commit: forms that stage as they commit
     $guidPlain = @{ tool_name = 'Bash'; cwd = $guid; tool_input = @{ command = '' } }
     foreach ($bad in @('git commit -am x', 'git commit -a -m x', 'git commit --all -m x', 'git commit -m x -- Assets/G.cs', 'git commit -m x Assets/G.cs',

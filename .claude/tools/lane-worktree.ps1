@@ -31,7 +31,8 @@ stray writes into the main checkout around a worktree dispatch, and clean up a s
   -Clean -Slug <s> -Into <ref> [-Worktree "<p1>;<p2>"] [-FeatureBranch] [-DryRun] [-Repo <dir>]
       Removes what slug <s> left behind, and only what is proven to be in <ref> (a local branch, or HEAD of the main
       checkout while it is on a branch). Scope: worktrees on a lane/<s>/* branch, the linked worktrees named in
-      -Worktree (";"-separated), lane/<s>/* branches, backup/<s>/* tags, and feature/<s> with -FeatureBranch only.
+      -Worktree (";"-separated; only under <main>/.claude/worktrees/, no link on the way; their branch goes only when
+      it is a lane/<s>/* one), lane/<s>/* branches, backup/<s>/* tags, and feature/<s> with -FeatureBranch only.
       A worktree goes when it is clean and its HEAD is in <ref> (git worktree remove), or when it is still exactly
       what -Apply recorded and one commit in <base>..<ref> holds that change at every touched path (git worktree
       remove --force). Ignored files go with it. Never removed: the main checkout, a locked worktree, one holding the
@@ -240,6 +241,19 @@ function Get-BusyBranches([string]$Root) {
     return $busy
 }
 
+# Why a -Worktree path may not be cleaned, or $null. $Full is already normalised (no ..); a junction or symlink
+# anywhere below the main checkout could lead out of .claude/worktrees/.
+function Find-WorktreePathProblem([string]$Full, [string]$Root) {
+    $top = Get-NormPath $Root
+    $home_ = Get-NormPath (Join-Path $top '.claude/worktrees')
+    if (-not (Test-Inside $Full $home_) -or $Full.Length -le $home_.Length) { return "not under $home_" }
+    for ($p = $Full; $p.Length -gt $top.Length; $p = Split-Path $p -Parent) {
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return "goes through a link: $p" }
+    }
+    return $null
+}
+
 function New-Verdict([string]$Action, [string]$Detail, [string]$Head = '') {
     return [pscustomobject]@{ Action = $Action; Detail = $Detail; Head = $Head }
 }
@@ -257,7 +271,13 @@ function Test-Applied([string]$Root, [string]$Path, [string]$GitDir, [string]$He
     $headTree = Invoke-Git $Path @('rev-parse', '--verify', '--quiet', "$Head^{tree}")
     if ($headTree.Code -ne 0) { return New-Verdict 'keep' 'git cannot read the HEAD tree' }
     $headTree = $headTree.Out.Trim()
-    if ($Head -ne [string]$rec.head -and $headTree -ne $tree -and $HeadInTarget -ne 'yes') { return New-Verdict 'keep' 'changed since -Apply: new commits' }
+    # Commits made after -Apply may hold work a later commit reverted: each one must be the recorded tree.
+    if ($Head -ne [string]$rec.head -and $HeadInTarget -ne 'yes') {
+        $since = Invoke-Git $Path @('log', '--no-show-signature', '--format=%T', "$([string]$rec.head)..$Head", '--')
+        if ($since.Code -ne 0) { return New-Verdict 'keep' "git log failed: $(Join-Err $since.Err)" }
+        $sinceTrees = @($since.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not $sinceTrees.Count -or @($sinceTrees | Where-Object { $_ -ne $tree }).Count) { return New-Verdict 'keep' 'changed since -Apply: new commits' }
+    }
 
     # In a throwaway copy of the index: the tree staged now, then the tree on disk now.
     $index = [IO.Path]::GetTempFileName()
@@ -504,18 +524,17 @@ try {
 
             $all = @(Get-WorktreeList $main)
             $scope = @($all | Where-Object { -not $_.IsMain -and $_.Branch.StartsWith($lanePrefix, [StringComparison]::Ordinal) })
-            $explicitBranches = @()
             if ($PSBoundParameters.ContainsKey('Worktree')) {
                 $given = @($Worktree -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
                 if (-not $given.Count) { Stop-Usage '-Worktree "<p1>;<p2>": at least one path' }
                 foreach ($g in $given) {
                     $full = Get-NormPath ([IO.Path]::GetFullPath($g, (Get-Location).ProviderPath))
+                    $bad = Find-WorktreePathProblem $full $main
+                    if ($bad) { Stop-Usage "-Worktree $g is $bad" }
                     $hit = $all | Where-Object { $_.Path -eq $full } | Select-Object -First 1
                     if (-not $hit) { Stop-Usage "-Worktree is not a linked worktree of $($main): $g" }
                     if ($hit.IsMain) { Stop-Usage "-Worktree is the main checkout, not a linked worktree: $g" }
                     if (-not @($scope | Where-Object { $_.Path -eq $hit.Path }).Count) { $scope += $hit }
-                    $b = $hit.Branch
-                    if ($b -and $b -ne $intoRef -and $b -notmatch '^refs/heads/(feature/.*|lane/.*|main|master)$') { $explicitBranches += $b }
                 }
             }
 
@@ -546,7 +565,7 @@ try {
                 if ($line -match '^([0-9a-f]+) (.+?)\s*$') { [pscustomobject]@{ Oid = $Matches[1]; Name = $Matches[2] } }
             })
 
-            $branches = @($refs | Where-Object { $_.Name.StartsWith($lanePrefix, [StringComparison]::Ordinal) -or $explicitBranches -ccontains $_.Name })
+            $branches = @($refs | Where-Object { $_.Name.StartsWith($lanePrefix, [StringComparison]::Ordinal) })
             if ($FeatureBranch) { $branches += @($refs | Where-Object { $_.Name -ceq "refs/heads/feature/$Slug" }) }
             foreach ($b in $branches) {
                 $holder = $remaining | Where-Object { $_.Branch -ceq $b.Name } | Select-Object -First 1
@@ -554,7 +573,8 @@ try {
                 if ($b.Name -ceq $intoRef) { $why = 'it is the -Into branch' }
                 elseif ($holder) { $why = "checked out at $($holder.Path)" }
                 elseif ($busy -ccontains $b.Name) { $why = 'a rebase or bisect in progress uses it' }
-                elseif ((Test-Ancestor $main $b.Oid $target) -ne 'yes' -and -not ($appliedTips.ContainsKey($b.Name) -and $appliedTips[$b.Name] -ceq $b.Oid)) { $why = "tip $(Get-Short $b.Oid) is not proven in $intoName" }
+                # The -Apply proof frees a lane branch only; feature/<s> goes by ancestry alone.
+                elseif ((Test-Ancestor $main $b.Oid $target) -ne 'yes' -and -not ($b.Name.StartsWith($lanePrefix, [StringComparison]::Ordinal) -and $appliedTips.ContainsKey($b.Name) -and $appliedTips[$b.Name] -ceq $b.Oid)) { $why = "tip $(Get-Short $b.Oid) is not proven in $intoName" }
                 if ($why) { Write-Output "Kept branch: $($b.Name) ($why)"; $kept++; continue }
                 if ($DryRun) { Write-Output "Would delete branch: $($b.Name) ($(Get-Short $b.Oid))" }
                 else {
