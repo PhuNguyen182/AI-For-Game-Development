@@ -18,6 +18,14 @@ Base casing: rule `csharp.md`; this table lists only the additions.
 | Event | PascalCase, what happened, no prefix: `PlayerDied`; its handler `OnPlayerDied` |
 
 - No context repetition (`Player.health`, not `Player.playerHealth`). Game-dev abbreviations only (`Hp`, `Ui`, `Vfx`, `Ai`; never `plyrMgr`). Single letters only for loop counters. Never `__`.
+- Clear but short:
+
+| Too vague | Too long | Use |
+|---|---|---|
+| `Handle()` | `HandleDamageTakenByThePlayer()` | `TakeDamage()` |
+| `t` | `timeRemainingUntilNextSpawn` | `spawnTimer` |
+| `flag` | `isPlayerCurrentlyAbleToJump` | `CanJump` |
+| `Manager` | `EnemySpawningAndPoolingManager` | `EnemySpawner` |
 
 ## Unity override — Inspector-serialized fields use camelCase
 - A `public` field on a `[Serializable]` type, or a `[SerializeField]` private/protected field: camelCase, no `_`. A public non-serialized member stays PascalCase.

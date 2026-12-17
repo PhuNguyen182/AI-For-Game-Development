@@ -56,16 +56,22 @@ Full detail: skill `csharp-standards`. Feature docs: skill `feature-docs`.
 ### Style
 - Explicit access modifier on every type and member. `using` outside the namespace. File-scoped namespaces need C# 10 — Unity 6.0 is C# 9, so block-scoped unless the project's compiler is newer.
 - Allman braces, 4 spaces. Never a body on its header's line; a one-statement body may skip braces.
-- `this.` on every instance member. Private fields `_camelCase`, static `s_camelCase`, serialized fields `camelCase`, constants PascalCase, booleans `Is/Has/Can`, handlers `On<Event>`, async `…Async`.
+- No `this.` unless it is needed: a parameter or local shadows the member, or an extension method is called on the instance.
 - `var` only when the type is obvious; explicit type in `foreach`. Keywords over `System.Int32`.
-- Null: `is null` / `is not null` for plain C#; implicit bool (`if (this.collider)`) for `UnityEngine.Object`.
+- Null: `is null` / `is not null` for plain C#; implicit bool (`if (target)`) for `UnityEngine.Object`.
 - Modern operators (`?.`, `??=`, pattern matching, `switch` expressions). Check the project's C# version before newer syntax.
 - No magic numbers or strings. No `[Obsolete]` APIs in new code.
 - Catch specific exceptions only; `using` for `IDisposable`.
 
+### Naming
+- Every name (type, method, variable, parameter, file, asset) is clear, states its meaning and is no longer than that needs: `spawnDelay`, not `d` or `delayTimeBeforeEnemySpawns`.
+- Types and properties are nouns, methods are verbs. No context repetition (`Player.health`), no invented abbreviations.
+- Casing per .NET and Unity conventions: private fields `_camelCase`, static `s_camelCase`, serialized fields `camelCase`, constants PascalCase, booleans `Is/Has/Can`, handlers `On<Event>`, async `…Async`.
+
 ### Comments
-- English. Explain the non-obvious why, never the what. `//` on its own line.
-- Small member: none or one line. Complex member: XML doc — role, parts, mechanism.
+- English. Comment only what is important and not evident from the code; otherwise no comment.
+- Every comment has two levels, in order: 1. what it does, 2. why it does it that way.
+- Inline: two `//` lines, what then why. Complex member: XML doc — `<summary>` what, `<remarks>` why.
 
 ### Hot paths (`Update`, `FixedUpdate`, per-tick)
 - No allocation: no `new`, LINQ, string building or boxing.

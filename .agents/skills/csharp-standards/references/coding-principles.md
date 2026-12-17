@@ -35,13 +35,25 @@ Synthesized from project decisions; adds to rule `csharp.md`.
 - `Func<>`/`Action<>` for C#-only callbacks; `UnityEvent` when the Inspector must wire it.
 
 ## `this.` qualification
-- Every instance field, property, method and event, even with a `_` prefix and no collision — deliberate divergence from the C# default so instance state stands out from locals in long `Update`/coroutine bodies. Statics take the type name.
+- Omitted by default, as in the C# convention (IDE0003); `_` and `s_` already mark fields.
+- Kept where removing it changes meaning or fails to compile: a parameter or local with the member's name (`this.speed = speed`), an extension method called on the instance.
 
 ## `var` and LINQ
 - LINQ is fine in editor tooling, SDK/config code and one-off setup; never in a hot path.
 
 ## Comments
 - Policy per rule `csharp.md`. Form: `//` on its own line above the code, capitalised, ending with a period; never `/* */` or trailing.
+- Important enough to comment: a non-obvious formula, an ordering or lifecycle dependency, a workaround, a performance trade-off, a boundary assumption.
+
+```csharp
+// Clamps the step to 50 ms.
+// A hitch after app resume would otherwise tunnel the ball through walls.
+float step = Mathf.Min(Time.deltaTime, MaxStep);
+
+/// <summary>Grants the reward for a finished rewarded ad.</summary>
+/// <remarks>Keyed by impression id, because some mediation SDKs fire the callback twice.</remarks>
+public void GrantReward(string impressionId)
+```
 
 ## Exception handling
 - `using` statement or declaration for every `IDisposable`, never manual `try/finally` + `Dispose()`; release on every path, early returns included.
@@ -69,11 +81,11 @@ Synthesized from project decisions; adds to rule `csharp.md`.
 
 ```csharp
 // UnityEngine.Object: implicit bool, not `== null`.
-if (!this.ballRigidbody)
+if (!ballRigidbody)
     return;
 
 // Plain C#.
-if (this.combatState is null)
+if (_combatState is null)
     return;
 ```
 

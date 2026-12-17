@@ -17,8 +17,8 @@ Code style follows `csharp-standards`.
 private static readonly ProfilerMarker SpawnMarker = new("WaveSpawner.SpawnWave");
 private ProfilerRecorder _mainThread;
 
-private void OnEnable()  => this._mainThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Main Thread", 15);
-private void OnDisable() => this._mainThread.Dispose();
+private void OnEnable()  => _mainThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Main Thread", 15);
+private void OnDisable() => _mainThread.Dispose();
 
 public void SpawnWave(int count)
 {
