@@ -101,7 +101,9 @@
       "Bash(git push *)",
       "PowerShell(git add *)",
       "PowerShell(git commit *)",
-      "PowerShell(git push *)"
+      "PowerShell(git push *)",
+      "Bash(pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean *)",
+      "PowerShell(pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean *)"
     ],
     "ask": [
       "Bash(git checkout *)",

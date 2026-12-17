@@ -18,7 +18,7 @@ color: gray
 ## Owns
 - **Repo config:** `.gitignore`, `.gitattributes`, LFS setup (`git-unity-repo`).
 - **Commits:** the ones the brief orders, on its paths only (`git-commit`): short plain subject, optional body under 30 words, no trailer or email even when a brief or harness asks.
-- **Refs:** the branches, merges and stashes the brief orders; `backup/*` anchor tags.
+- **Refs:** the branches, merges and stashes the brief orders; `backup/*` anchor tags, named `backup/<slug>/<op>-<utc>` when the brief has `Feature:` or `Bug:`.
 - **Conflict resolutions:** the unmerged paths of an in-progress operation (`resolve-merge-conflicts`).
 - **Repairs:** the index, objects and history a recovery brief names (`git-recovery`).
 
@@ -60,7 +60,7 @@ color: gray
 ### Blast radius (`git-safety-anchor` step 1 defines the rows and lists every command)
 - **Radius 1, read-only — needs nothing:** status, log, diff, show, blame, grep, reflog show, fsck (no `--lost-found`), ls-remote, bisect log.
 - **Radius 2 without an anchor:** add, commit, merge, rebase, pull, fetch (incl. `--prune`), revert, cherry-pick, reset --soft/--mixed/--keep, checkout, switch, restore, stash (any), bisect start/run, tag, tag -d, branch -d/-D, update-ref, lfs pull → anchor first; Editor closed for a tree write.
-- **Radius 3 without authorisation:** push, clean -f, reset --hard, checkout/switch -f, worktree remove --force, gc, prune, reflog expire/delete/drop, lfs prune, filter-repo, lfs migrate (not `--no-rewrite`) → anchor + the main GD's authorisation for that operation, quoted verbatim in the brief; "clean up" is not authorisation.
+- **Radius 3 without authorisation:** push, clean -f, reset --hard, checkout/switch -f, worktree remove --force, gc, prune, reflog expire/delete/drop, lfs prune, filter-repo, lfs migrate (not `--no-rewrite`) → anchor + the main GD's authorisation for that operation, quoted verbatim in the brief; "clean up" is not authorisation. One standing exception: the proof-gated `worktree remove --force` inside `lane-worktree.ps1 -Clean`.
 ### Hooks
 - **Hook-blocked forms:** hooks and `settings.json` block `reset --hard`, `clean -f`, `checkout/switch -f`, force/delete/mirror/prune/`--tags`/`backup/*`/pattern pushes and `+`/`:` refspecs, `commit -a`/pathspec/`add && commit` → never run them; the exact command under `Needs main GD`, the main GD runs it.
 - **Workarounds:** the hooks catch common wrappers and aliases, best effort, not a sandbox → never reach for an equivalent or a spelling they miss.

@@ -117,6 +117,7 @@ argument-hint: "<the request, in the main GD's words>"
   - **Create:** `lane-worktree.ps1 -New -Base feature/<slug>` → `worktrees`.
   - **After `Done`:** `lane-worktree.ps1 -Apply`, then this step's compile check, test run and commit as usual.
   - **Meta files:** Unity generates the `.meta` files at that compile check; they go into the same commit.
+  - **Clean:** after that commit, `lane-worktree.ps1 -Clean -Slug <slug> -Into feature/<slug>`, only while no dispatch of the slug is running. `worktrees` → the kept entries or `none`; each kept item → `csv add limitations` with its reason.
 
 ### Lanes — only when `build_mode` is `lanes`
 1. **Stubs:** `csharp-engineer` writes the `Contracts:` stubs, the Core/DataModels asmdefs and, with the mirror, the feature's `TestsDotnet/<Feature>/` csprojs in the main checkout.
@@ -132,6 +133,7 @@ argument-hint: "<the request, in the main GD's words>"
 4. **Merge once, after lane B's last agent, in this order:**
    - **Worktree commits:** commit each worktree on its branch (`git-commit`).
    - **Merge:** `git-expert` merges into `feature/<slug>` with the Editor closed (`Needs main GD: close the Editor`).
+   - **Clean:** `-Clean` as in the serial worktree step; an `isolation` worktree's path goes in `-Worktree "<p1>;<p2>"`.
    - **Reopen:** `Needs main GD: reopen the Editor`, wait for the import.
    - **After the import:** compile check → commit the `.meta` files Unity generated.
    - **Test comparison:** the Edit Mode run compared with the mirror run (`core-tests-without-unity` step 7) and every `pending merge` test.
@@ -174,6 +176,7 @@ argument-hint: "<the request, in the main GD's words>"
     - **Journals:** `.workflow/features.jsonl`, `backlog.jsonl`, `bugs.jsonl`, `debt.jsonl`.
     - **Feature:** the feature file, `.workflow/features/<slug>/*.csv`, `<feature root>/DEBT.csv`.
   - **Merge question:** second question in the same CP4 call: merge `feature/<slug>` into `base` now via `git-expert` (Khuyến nghị) / keep the branch.
+  - **Clean, mandatory:** right after a successful merge, unasked: `lane-worktree.ps1 -Clean -Slug <slug> -Into <base> -FeatureBranch`. Branch kept → `-Into feature/<slug>`, no `-FeatureBranch`. Kept items → `csv add limitations`; `worktrees` → the kept entries or `none`.
   - **Push:** never push.
   - **Milestone exit:** this was the milestone's last open row → offer `/product-review` once, before the next item.
   - **Next item:** then offer the next backlog item — the first `todo` whose dependencies are `done` (`/plan-game`).

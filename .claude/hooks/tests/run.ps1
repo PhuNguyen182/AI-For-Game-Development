@@ -532,11 +532,13 @@ try {
 
     # git-guard: the auto-allowed `git tag backup/*` creates anchors only
     foreach ($bad in @('git tag backup/x -d v1.0', 'git tag -f backup/x', 'git tag backup/x -f HEAD', 'git tag -d backup/x v1.0',
-            'git tag --sort=refname -f backup/x HEAD', 'git tag --format=x -f backup/x', 'git tag -i -f backup/x')) {
+            'git tag --sort=refname -f backup/x HEAD', 'git tag --format=x -f backup/x', 'git tag -i -f backup/x',
+            'git tag -f backup/my-feature/merge-20261030T000000Z', 'git tag -a backup/my-feature/merge-20261030T000000Z -m x', 'git tag -d backup/my-feature/x v1.0')) {
         Check "git-guard blocks: $bad" (Guarded $bad) 2
     }
     foreach ($ok in @('git tag backup/merge-20261030T000000Z', 'git tag backup/x abc1234', 'git tag -d backup/x', 'git tag -a v1.2.0 -m release',
-            "git tag -l 'backup/*'", 'git tag --list backup/* --sort=-creatordate')) {
+            "git tag -l 'backup/*'", 'git tag --list backup/* --sort=-creatordate',
+            'git tag backup/my-feature/merge-20261030T000000Z', 'git tag backup/bug-0042/reset-20261030T000000Z abc1234', 'git tag -d backup/my-feature/x')) {
         Check "git-guard allows: $ok" (Guarded $ok) 0
     }
 

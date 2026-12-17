@@ -23,7 +23,7 @@ Everything below is built in code unless marked not built. How far each part is 
 |---|---|
 | Live probes (T0, real `codex-cli 0.172.0` on Windows 11) | stdin prompt + `--output-schema`; hooks firing under `exec` and the JSON deny; `.codex/rules` enforced at run time; no network and no `git commit` in a worktree sandbox; the user-config flags; the logged-out (401) and model-missing shapes; the MXC backend enforcing the read deny on a model-issued command (probe P4c) |
 | Live runs (W5, real Codex, MXC) | **Framework task:** Codex built `-Status -Json` in a worktree of this repo; applied; suites and `/verify-layer` passed (L-020). **C# end to end:** Codex wrote a Core rule + 8 NUnit cases in a temp game repo; host `dotnet test` 8/8 before and after `-Apply` (L-021); `code-reviewer` verdict Approve (reported by the main session). **D-020 deny at OS level:** a `.env` file entry and the `Library/` folder of the main checkout were access-denied, a control file readable (L-021). **Fallback:** after a usage-limit event (fake codex), a Claude `csharp-engineer` finished the step in the same worktree, 12/12 tests, `-Stray` working (L-022). **AC24:** a planted key written by Codex via `apply_patch` was blocked by the generated hook (L-025). **Rework:** review findings went back to Codex as a fresh exec with the earlier envelope (L-029). **Review-r1 re-runs:** a worker `Done` whose sandbox-blocked `dotnet test` the dispatcher re-ran on the host: pass (L-037); the main-checkout hook launcher blocked a planted key while a tracked planted `pwsh.cmd` in the repo root never ran (L-036). The deny canary passed on every run. |
-| Fixture tests (VS and HK suites, fake codex, temp repos) | dispatcher outcome order, routing, vendor status (`-Status -Json`, held-handle locks), argv for exec and resume, resume origin check, test re-run placement, the sandbox-only `Partial` upgrade, protected paths, attach/timeout; `lane-worktree.ps1` apply and stray checks; `framework-sync.ps1` vendor files and `core.hooksPath` cases; the auto saver toggle and status line |
+| Fixture tests (VS and HK suites, fake codex, temp repos) | dispatcher outcome order, routing, vendor status (`-Status -Json`, held-handle locks), argv for exec and resume, resume origin check, test re-run placement, the sandbox-only `Partial` upgrade, protected paths, attach/timeout; `lane-worktree.ps1` apply, stray and `-Clean` checks (`VS-LANE-CLEAN-*`); `framework-sync.ps1` vendor files and `core.hooksPath` cases; the auto saver toggle and status line |
 | **Not live-verified** | a resume in the session's own worktree (`codex exec resume` ran live but only across worktrees, where it cannot write: L-026); the sandbox-only `Partial` → `Done` upgrade; macOS/Linux (Unix paths; the VS dispatcher part is Windows-only, LIM-011); `framework-sync.ps1` on a real game project; the auto toggle under a real Claude Code status line |
 | **Never triggered live** | a real Codex usage-limit event: its patterns come from strings in the Codex binary (probe P-d); the W5 fallback used a fake codex |
 
@@ -103,6 +103,7 @@ dispatch-external.ps1
 text envelope -> proxy -> main session
   5. serial / fix:  lane-worktree.ps1 -Apply  -> compile + test check here  (/feature step 4: commit; /fix: uncommitted)
      lane A:        commit + merge as in /feature Lanes
+     then, once the work is committed or merged:  lane-worktree.ps1 -Clean  (/fix: after the commit that holds the fix)
   6. log row: vendor = codex:<model>/<effort>
 ```
 
@@ -180,7 +181,25 @@ files stay local and pre-commit refuses them.
 into the main checkout's working tree, unstaged and uncommitted. It refuses when main HEAD ≠ Base, a touched path is
 dirty in the main checkout, `git apply --check` fails, or the diff holds a secret (scanned with no exemption) or forbidden file. It never resets. In
 a Unity project, read `.workflow/editor.lock` before applying into `Assets/`; Unity makes the `.meta` files at the
-compile check, and they go into the same commit.
+compile check, and they go into the same commit. A successful apply records its base, HEAD and tree as
+`lane-apply.json` in the worktree's own git dir; `-Clean` proves against it.
+
+### Cleanup
+
+`lane-worktree.ps1 -Clean -Slug <s> -Into <branch>` removes what the slug left behind, and only what is proven to be in
+`<branch>` (a local branch, or `HEAD` of a main checkout that is on one). An `-Apply` that is not committed yet proves
+nothing: run it after the commit or merge, and only while no dispatch of the slug is running. `-DryRun` previews.
+
+| Item | Removed when |
+|---|---|
+| Worktree on `lane/<s>/*`, or named in `-Worktree "<p1>;<p2>"` | clean and its HEAD is in `<branch>`; or unchanged since `-Apply` and one commit in `<branch>` holds the applied change at every touched path (`worktree remove --force`). Ignored files go with it. |
+| Branch `lane/<s>/*` | no remaining worktree holds it, and its tip is in `<branch>` or its worktree passed the `-Apply` proof |
+| Tag `backup/<s>/*` | its commit is in `<branch>`, or its tree is the tree of a commit there |
+| Branch `feature/<s>` (only with `-FeatureBranch`) | it is in `<branch>`, is not `<branch>` and is not checked out |
+
+Everything else is kept with a reason (exit 1), including a locked worktree, one holding the cwd, one mid-merge or
+mid-rebase, one with a nested repository, and any item whose check fails. `backup/*` tags without a slug are listed,
+never deleted.
 
 ## 7. Routing and failover
 
@@ -266,10 +285,12 @@ All from the main checkout or one of its worktrees: `pwsh -NoProfile -File .clau
 | `lane-worktree.ps1 -New -Slug <s> -Task <t> -Attempt <n> -Base <ref>` | New worktree and `lane/<s>/<t>-a<n>` branch. |
 | `lane-worktree.ps1 -Apply -Worktree <path> -Base <sha>` | Apply back (§6). |
 | `lane-worktree.ps1 -Snapshot <file>` · `-Stray <file>` | Stray-write check around a Claude worktree dispatch; keep `<file>` outside the repo. |
+| `lane-worktree.ps1 -Clean -Slug <s> -Into <branch> [-Worktree "<p1>;<p2>"] [-FeatureBranch] [-DryRun]` | Remove the slug's proven worktrees, branches and `backup/<s>/*` tags (§6 Cleanup). Allowed without a prompt when typed as `pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean …`. |
 | `vendor-sync.ps1` · `-Check` · `-DryRun` | Regenerate · list stale files (exit 1) · preview. |
 
 Exit codes: dispatcher 0 (any status), 3 (`Running:`), 64 (usage), 70 (internal); 64 and 70 still print a `Failed`
-envelope. `lane-worktree.ps1`: 0, 1 (stray paths), 2 (secret scan could not run), 3 (refused), 64, 70.
+envelope. `lane-worktree.ps1`: 0, 1 (stray paths; `-Clean`: items kept), 2 (secret scan could not run), 3 (refused),
+64, 70.
 
 ## 9. Saver mode
 

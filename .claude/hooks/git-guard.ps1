@@ -59,7 +59,7 @@ foreach ($g in (Get-GitCalls ([string]$in.tool_input.command) $cwd)) {
                 # git into list mode (with them `-f` fails); --sort, --format, -i stay in create mode, where -f moves a tag.
                 $listing = [bool]($opts | Where-Object { $_ -match '^(?:-l|--list|-n\d*|--(?:no-)?contains|--points-at|--(?:no-)?merged)(?:=|$)' })
                 if (($names | Where-Object { $_ -like 'backup/*' }) -and $opts.Count -gt 0 -and -not $cleanup -and -not $listing) {
-                    $why = 'git tag backup/... with an option (create an anchor bare: git tag backup/<op>-<utc> [<sha>]; delete with git tag -d backup/... only)'
+                    $why = 'git tag backup/... with an option (create an anchor bare: git tag backup/<slug>/<op>-<utc> [<sha>]; delete with git tag -d backup/... only)'
                 }
             }
         }
