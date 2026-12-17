@@ -26,11 +26,24 @@ function Deny-Call([string]$Message) {
 $script:VendorName = $null
 trap { Deny-Call "Blocked: the vendor hook failed ($_) - the call was not checked." }
 
-# A .git file in this folder or any folder above it marks a linked worktree (or a submodule): never run from there.
-$up = [IO.Path]::GetFullPath($PSScriptRoot)
+# Only a main checkout in no other repository runs this: a .git file in this folder or any folder above it marks a linked
+# worktree (or a submodule); a second .git entry above the checkout marks a repository nested in another one (a worktree
+# under .claude/worktrees/ whose .git file was swapped for a `git init` folder); and no copy under .claude/worktrees/ runs.
+# A copy in no repository at all (a test's temp copy) runs.
+$here = [IO.Path]::GetFullPath($PSScriptRoot)
+if (($here.Replace('\', '/') + '/') -match '(?i)/\.claude/worktrees/') {
+    Deny-Call "Blocked: vendor-hook.ps1 runs from under .claude/worktrees/ ($here), which a worker can write - the call was not checked. Regenerate .codex/hooks.json with vendor-sync.ps1 so the hook runs from the main checkout."
+}
+$repos = 0
+$up = $here
 while ($up) {
-    if ([IO.File]::Exists([IO.Path]::Combine($up, '.git'))) {
+    $dotGit = [IO.Path]::Combine($up, '.git')
+    if ([IO.File]::Exists($dotGit)) {
         Deny-Call "Blocked: vendor-hook.ps1 runs from inside the linked worktree $up, which the worker can write - the call was not checked. Regenerate .codex/hooks.json with vendor-sync.ps1 so the hook runs from the main checkout."
+    }
+    if ([IO.Directory]::Exists($dotGit)) { $repos++ }
+    if ($repos -gt 1) {
+        Deny-Call "Blocked: vendor-hook.ps1 runs from a repository nested inside another one ($up holds a .git folder too) - the call was not checked. It runs only from a main checkout."
     }
     $up = [IO.Path]::GetDirectoryName($up)
 }

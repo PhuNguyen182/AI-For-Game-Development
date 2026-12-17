@@ -327,6 +327,25 @@ try {
     Check 'HK-ADAPT-wt: ... and never loads that worktree''s common.ps1' (Test-Path -LiteralPath $wtMarker) $false
     $r = AdFrom (Join-Path $wm '.claude/hooks') (AdCodexShell 'echo hi' $wl)
     Check 'HK-ADAPT-wt: control: the main checkout''s copy passes the same call' (AdCodexVerdict $r) 'allow'
+    # A worktree nested in the main checkout whose .git file was swapped for a `git init` folder (review round 2).
+    $wn = Join-Path $wm '.claude/worktrees/n1'
+    AdGit -C $wm worktree add -q -b lane/s1/n1 $wn
+    Remove-Item -LiteralPath (Join-Path $wn '.git') -Force
+    AdGit init -q $wn
+    New-Item -ItemType Directory -Force (Join-Path $wn '.claude/hooks') | Out-Null
+    Copy-Item (Join-Path $adHookDir '*.ps1'), (Join-Path $adHookDir 'secret-patterns.txt') (Join-Path $wn '.claude/hooks')
+    Set-Content (Join-Path $wn '.claude/hooks/common.ps1') "Set-Content -LiteralPath '$wtMarker' loaded"
+    Check 'fixture: the nested worktree''s .git is a folder' (Test-Path -LiteralPath (Join-Path $wn '.git') -PathType Container) $true
+    $r = AdFrom (Join-Path $wn '.claude/hooks') (AdCodexShell 'echo hi' $wn)
+    Check 'HK-ADAPT-wt: a copy in a nested worktree whose .git is a folder denies' ((AdCodexVerdict $r) -eq 'deny' -and -not (Test-Path -LiteralPath $wtMarker)) $true
+    # The same nesting outside .claude/worktrees/: a repository inside another one.
+    $wo = Join-Path $wm 'inner'
+    New-Item -ItemType Directory -Force (Join-Path $wo '.claude/hooks') | Out-Null
+    AdGit init -q $wo
+    Copy-Item (Join-Path $adHookDir '*.ps1'), (Join-Path $adHookDir 'secret-patterns.txt') (Join-Path $wo '.claude/hooks')
+    Set-Content (Join-Path $wo '.claude/hooks/common.ps1') "Set-Content -LiteralPath '$wtMarker' loaded"
+    $r = AdFrom (Join-Path $wo '.claude/hooks') (AdCodexShell 'echo hi' $wo)
+    Check 'HK-ADAPT-wt: a copy in a repository nested inside another denies' ((AdCodexVerdict $r) -eq 'deny' -and $r.Out -match 'nested inside another' -and -not (Test-Path -LiteralPath $wtMarker)) $true
 
     # Codex leaves the hook's stdin open after the JSON (probe P2): the verdict must come without end of input.
     function AdOpenStdin([string]$Check, [hashtable]$Payload) {

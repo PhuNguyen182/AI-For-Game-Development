@@ -388,11 +388,16 @@ Add-Output '.codex/rules/framework.rules' ($rules -join "`n")
 # ---- Codex hooks ----------------------------------------------------------------------------------------------------
 # A hook runs outside the worker's sandbox with the worktree as its cwd (probe P2), and the worker can write every file in
 # its worktree. So the command never runs a script by a relative path: it finds the main checkout from git's common dir
-# (the worktree's .git file, the main .git and the files outside the worktree are read-only to the worker), then runs that
-# checkout's .claude/hooks/vendor-hook.ps1. It denies, as JSON on stdout, when git cannot name a main checkout, when the
-# common dir is not a checkout's .git, when git or the main checkout lies inside a linked worktree above the cwd (any
-# folder holding a .git file), when the script is missing, or when it cannot start (a process-scope Bypass on Windows
-# first, as vendor-hook.ps1 gives its gates). The text is fixed: only the -Check word, from this script,
+# (under MXC the worktree's .git file, the main .git and the files outside the worktree are read-only to the worker:
+# probe P4d), then runs that checkout's .claude/hooks/vendor-hook.ps1. It denies, as JSON on stdout, when git cannot name
+# a main checkout; when the common dir is not a checkout's .git; when git or the main checkout lies inside a linked
+# worktree above the cwd (any folder holding a .git file); when the main checkout sits inside another repository (a .git
+# file or folder in any folder above it: a worktree whose .git file was swapped for a `git init` folder resolves to
+# itself, and a nested worktree has its main checkout above it); when the main checkout lies under .claude/worktrees/;
+# when the cwd is under .claude/worktrees/<name>/ and git names the main checkout as its top (the worktree link is gone);
+# when the script is missing; or when it cannot start (a process-scope Bypass on Windows first, as vendor-hook.ps1 gives
+# its gates). So a main checkout inside another repository (a submodule, a home folder under git) is always refused.
+# The text is fixed: only the -Check word, from this script,
 # goes in; paths are read at run time as data, never as code. -EncodedCommand (UTF-16LE base64) keeps the one command
 # string free of quotes and $, so it reads the same whatever shell Codex hands it to.
 $VendorHookLauncher = @'
@@ -412,6 +417,18 @@ try {
     if ([IO.Path]::GetFileName($c) -cne '.git' -or -not [IO.Directory]::Exists($c)) { D 'the git common dir is not a checkout .git folder' }
     $m = [IO.Path]::GetDirectoryName($c)
     if (I $m) { D 'the main checkout resolves inside a linked worktree' }
+    $u = [IO.Path]::GetDirectoryName($m)
+    while ($u) {
+        $e = [IO.Path]::Combine($u, '.git')
+        if ([IO.File]::Exists($e) -or [IO.Directory]::Exists($e)) { D 'the main checkout resolves inside another repository' }
+        $u = [IO.Path]::GetDirectoryName($u)
+    }
+    if (($m.Replace('\', '/') + '/') -match '(?i)/\.claude/worktrees/') { D 'the main checkout resolves under .claude/worktrees/' }
+    if (($w.Replace('\', '/') + '/') -match '(?i)/\.claude/worktrees/[^/]+/') {
+        $t = @(& $x rev-parse --path-format=absolute --show-toplevel 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $t.Count -ne 1) { D 'git cannot name the top of the worktree' }
+        if ([IO.Path]::GetFullPath([string]$t[0]).TrimEnd('\', '/') -ieq $m.TrimEnd('\', '/')) { D 'a folder under .claude/worktrees/ has no worktree link of its own' }
+    }
     $s = [IO.Path]::Combine($m, '.claude', 'hooks', 'vendor-hook.ps1')
     if (-not [IO.File]::Exists($s)) { D 'the main checkout has no .claude/hooks/vendor-hook.ps1' }
 } catch { D 'the vendor hook launcher failed' }
@@ -423,7 +440,9 @@ exit $LASTEXITCODE
 '@
 function Get-VendorHookCommand([string]$CheckName) {
     if ('shell', 'write' -cnotcontains $CheckName) { Stop-Input "vendor hook check '$CheckName' is not shell or write" }
-    $text = $VendorHookLauncher.Replace("`r`n", "`n").Replace('__CHECK__', $CheckName)
+    # Indentation dropped: the launcher has no here-string, and cmd.exe caps a command line at 8191 characters.
+    $text = ((($VendorHookLauncher.Replace("`r`n", "`n")) -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n").Replace('__CHECK__', $CheckName)
+    if ($text.Length -gt 2900) { Stop-Input "the vendor hook launcher is $($text.Length) characters; keep it under 2900 so the command fits 8191" }
     return 'pwsh -NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
 }
 $shellTool = [string]$Codex.hook_tools.shell; $writeTool = [string]$Codex.hook_tools.write

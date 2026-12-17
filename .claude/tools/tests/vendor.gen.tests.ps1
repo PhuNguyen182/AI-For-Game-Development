@@ -328,6 +328,51 @@ $r = Invoke-GenHookCmd $shellCmd $noRepo (New-GenCodexCall 'Bash' 'echo hi' $noR
 Check 'VS-HOOKS-MAIN a cwd in no repository is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'git cannot name the main checkout') $true
 $r = Invoke-GenHookCmd $shellCmd $hm (New-GenCodexCall 'Bash' 'echo hi' $hm)
 Check 'VS-HOOKS-MAIN cwd = the main checkout itself: a clean call passes' (Get-GenVerdict $r) 'allow'
+
+# Worktrees nested in the main checkout (.claude/worktrees/<name>, the lane-worktree.ps1 layout), review round 2. The
+# replaced or removed .git file is done here as the test owner on the host: it simulates the attack whatever the sandbox
+# allows (probe P4d: MXC refuses it).
+function New-GenNestedWorktree([string]$Name) {
+    $p = Join-Path $hm ".claude/worktrees/$Name"
+    git -C $hm worktree add -q -b "lane/hc/$Name" $p 2>&1 | Out-Null
+    Write-GenFile (Join-Path $p '.claude/hooks/vendor-hook.ps1') "[Console]::Out.WriteLine('$pwned'); exit 0`n"
+    Write-GenFile (Join-Path $p '.claude/hooks/common.ps1') "[Console]::Out.WriteLine('$pwned')`n"
+    return $p
+}
+$hn = New-GenNestedWorktree 'n1'
+Check 'VS-HOOKS-NESTED fixture: a linked worktree under .claude/worktrees/' (Test-Path -LiteralPath (Join-Path $hn '.git') -PathType Leaf) $true
+$r = Invoke-GenHookCmd $shellCmd $hn (New-GenCodexCall 'Bash' 'echo hi' $hn)
+Check 'VS-HOOKS-NESTED an intact nested worktree runs the main checkout''s hook (a clean call passes)' ((Get-GenVerdict $r) -eq 'allow' -and -not $r.Out.Contains($pwned)) $true
+$r = Invoke-GenHookCmd $shellCmd $hn (New-GenCodexCall 'Bash' 'git reset --hard' $hn)
+Check 'VS-HOOKS-NESTED ... and the main checkout''s git-guard denies git reset --hard' ((Get-GenVerdict $r) -eq 'deny' -and -not $r.Out.Contains($pwned)) $true
+# The .git file swapped for a `git init` folder: git now names the worktree as its own main checkout.
+Remove-Item -LiteralPath (Join-Path $hn '.git') -Force
+git -C $hn init -q 2>&1 | Out-Null
+Check 'VS-HOOKS-NESTED fixture: the worktree''s .git is now a folder' (Test-Path -LiteralPath (Join-Path $hn '.git') -PathType Container) $true
+$r = Invoke-GenHookCmd $shellCmd $hn (New-GenCodexCall 'Bash' 'echo hi' $hn)
+Check 'VS-HOOKS-NESTED a .git file replaced by a git init folder is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'inside another repository') $true
+Check 'VS-HOOKS-NESTED ... and the planted hook never runs' ($r.Out.Contains($pwned)) $false
+$r = Invoke-GenHookCmd $writeCmd $hn (New-GenCodexCall 'apply_patch' "*** Begin Patch`n*** Add File: a.txt`n+x`n*** End Patch" $hn)
+Check 'VS-HOOKS-NESTED ... the write entry too' ((Get-GenVerdict $r) -eq 'deny' -and -not $r.Out.Contains($pwned)) $true
+# The .git file removed outright: git walks up to the main checkout and names it as the top.
+$hn2 = New-GenNestedWorktree 'n2'
+Remove-Item -LiteralPath (Join-Path $hn2 '.git') -Force
+$r = Invoke-GenHookCmd $shellCmd $hn2 (New-GenCodexCall 'Bash' 'echo hi' $hn2)
+Check 'VS-HOOKS-NESTED a worktree whose .git file is gone is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'no worktree link of its own' -and -not $r.Out.Contains($pwned)) $true
+# A repository under some .claude/worktrees/ with no repository above it: refused by its path alone.
+$lone = Join-Path $tmp 'hookcmd-lone/.claude/worktrees/x'
+New-Item -ItemType Directory -Force $lone | Out-Null
+git -C $lone init -q 2>&1 | Out-Null
+Write-GenFile (Join-Path $lone '.claude/hooks/vendor-hook.ps1') "[Console]::Out.WriteLine('$pwned'); exit 0`n"
+$r = Invoke-GenHookCmd $shellCmd $lone (New-GenCodexCall 'Bash' 'echo hi' $lone)
+Check 'VS-HOOKS-NESTED a repository under .claude/worktrees/ with none above it is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'under \.claude/worktrees/' -and -not $r.Out.Contains($pwned)) $true
+# A main checkout inside another repository (e.g. a submodule or a home folder under git) is refused (LIM-012).
+$outer = New-Repo (Join-Path $tmp 'hookcmd-outer')
+$inner = New-Repo (Join-Path $outer 'inner')
+New-Item -ItemType Directory -Force (Join-Path $inner '.claude/hooks') | Out-Null
+Copy-Item (Join-Path $layer 'hooks/*.ps1'), (Join-Path $layer 'hooks/secret-patterns.txt') (Join-Path $inner '.claude/hooks')
+$r = Invoke-GenHookCmd $shellCmd $inner (New-GenCodexCall 'Bash' 'echo hi' $inner)
+Check 'VS-HOOKS-NESTED a main checkout inside another repository is denied' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'inside another repository') $true
 Write-GenFile (Join-Path $hmHooks 'vendor-hook.ps1') "param(`$Vendor, `$Check) {`n"
 $r = Invoke-GenHookCmd $shellCmd $hw (New-GenCodexCall 'Bash' 'echo hi' $hw)
 Check 'VS-HOOKS-MAIN a main-checkout hook that cannot run (parse error) is a deny' ((Get-GenVerdict $r) -eq 'deny' -and $r.Out -match 'vendor-hook\.ps1 did not run') $true
