@@ -780,6 +780,59 @@ Check 'VS-DISP-TIMEOUT Summary: worker timed out' (Get-DispField $r.Text 'Summar
 $ex = @(Get-DispRecords $rec 'exec')
 Check 'VS-DISP-TIMEOUT fake codex process killed' ($ex.Count -eq 1 -and -not (Get-Process -Id $ex[0].Pid -ErrorAction SilentlyContinue)) $true
 
+# ---- VS-DISP-TIMEOUT-TREE (AC22): past total_timeout_min the whole tree dies, a grandchild of the worker too ------
+# The run is checked live first (positive control: grandchild and fake codex both running), then -Attach waits for the
+# timeout and both must be gone.
+# 'alive' only while the PID still runs a command line with the marker, so a reused PID is never taken for (or killed
+# as) a fixture process; 'gone' when no such process; 'query failed: ...' when Win32_Process cannot be read, which
+# fails every check instead of reading as dead.
+function Get-DispProcState([int]$Id, [string]$Marker) {
+    if ($Id -le 0) { return 'no pid' }
+    try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$Id" -ErrorAction Stop }
+    catch { return "query failed: $($_.Exception.Message)" }
+    if ($p -and ([string]$p.CommandLine).Contains($Marker)) { return 'alive' }
+    return 'gone'
+}
+$tmt = New-DispMain 'tmotree' { param($c) $c.vendors.codex.total_timeout_min = 0.25 }
+$wt = New-DispWt $tmt 'timeout-tree'
+$rec = New-DispRec 'timeout-tree'
+$gcFile = Join-Path $rec 'grandchild.pid'
+$gcPid = 0
+$fakePid = 0
+$rid = $null
+try {
+    $r = Invoke-DispRun $tmt $wt $null $null @{ FAKE_CODEX_RECORD = $rec; FAKE_CODEX_MODE = 'tree'; FAKE_CODEX_SLEEP = '90' } '1'
+    $rid = [regex]::Match($r.Text, '(?m)^Running: (\S+)\s*$').Groups[1].Value
+    Check 'VS-DISP-TIMEOUT-TREE exit 3 while running' $r.Code 3
+    Check 'VS-DISP-TIMEOUT-TREE prints Running: <runId>' ($rid -match '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') $true
+    $until = [DateTime]::UtcNow.AddSeconds(8)
+    while (-not ((Test-Path -LiteralPath $gcFile) -and @(Get-DispRecords $rec 'exec').Count) -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 200 }
+    $ex = @(Get-DispRecords $rec 'exec')
+    if ($ex.Count) { $fakePid = $ex[0].Pid }
+    if (Test-Path -LiteralPath $gcFile) { $gcPid = [int](Get-Content -Raw -LiteralPath $gcFile) }
+    Check 'VS-DISP-TIMEOUT-TREE fake codex pid recorded' ($fakePid -gt 0) $true
+    Check 'VS-DISP-TIMEOUT-TREE grandchild pid recorded' ($gcPid -gt 0) $true
+    Check 'VS-DISP-TIMEOUT-TREE grandchild alive before the timeout' (Get-DispProcState $gcPid 'fake-codex-grandchild') 'alive'
+    Check 'VS-DISP-TIMEOUT-TREE fake codex alive before the timeout' (Get-DispProcState $fakePid 'fake-codex.ps1') 'alive'
+    $ra = Invoke-Disp $tmt.Main @('-Attach', $rid, '-MaxWaitSec', '60') $null
+    Check 'VS-DISP-TIMEOUT-TREE Status: Failed' (Get-DispField $ra.Text 'Status') 'Failed'
+    Check 'VS-DISP-TIMEOUT-TREE Summary: worker timed out' (Get-DispField $ra.Text 'Summary') 'worker timed out'
+    # Kill($true) returns once each process is told to end; give the OS a moment to reap them.
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    while ((Get-DispProcState $gcPid 'fake-codex-grandchild') -eq 'alive' -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 200 }
+    Check 'VS-DISP-TIMEOUT-TREE grandchild killed with the tree' (Get-DispProcState $gcPid 'fake-codex-grandchild') 'gone'
+    Check 'VS-DISP-TIMEOUT-TREE fake codex killed' (Get-DispProcState $fakePid 'fake-codex.ps1') 'gone'
+}
+finally {
+    # Whatever the dispatcher left alive dies here, so no fixture process outlives the suite. A run still live (an
+    # early failure above) is waited out first (an ended run returns at once), so the PIDs below are final.
+    if ($rid) { [void](Invoke-Disp $tmt.Main @('-Attach', $rid, '-MaxWaitSec', '60') $null) }
+    if ($gcPid -le 0 -and (Test-Path -LiteralPath $gcFile)) { $gcPid = [int](Get-Content -Raw -LiteralPath $gcFile) }
+    if ($fakePid -le 0) { $ex = @(Get-DispRecords $rec 'exec'); if ($ex.Count) { $fakePid = $ex[0].Pid } }
+    if ((Get-DispProcState $gcPid 'fake-codex-grandchild') -eq 'alive') { Stop-Process -Id $gcPid -Force -ErrorAction SilentlyContinue }
+    if ((Get-DispProcState $fakePid 'fake-codex.ps1') -eq 'alive') { Stop-Process -Id $fakePid -Force -ErrorAction SilentlyContinue }
+}
+
 # ---- VS-DISP-LIMIT, VS-DISP-SKIP-EXHAUSTED, VS-DISP-RESET (AC15) -----------------------------------------------
 $lim = New-DispMain 'lim' $null
 $wt = New-DispWt $lim 'limit'
@@ -806,6 +859,51 @@ $wt = New-DispWt $lim 'reset'
 $r = Invoke-DispRun $lim $wt $null $null @{ FAKE_CODEX_RECORD = $rec }
 Check 'VS-DISP-RESET after reset_at the dispatch runs (Done)' (Get-DispField $r.Text 'Status') 'Done'
 Check 'VS-DISP-RESET codex started' (@(Get-DispRecords $rec 'exec').Count) 2
+
+# ---- VS-DISP-LIMIT-WORDING-{later,dated,am,pm} (AC15): the other reset wordings of probe P-d -------------------
+# "Try again later." -> now + cooldown_minutes; "Try again at Dec 18th, 2026 3:45 PM." (%b %-d<ord>, %Y %-I:%M %p,
+# local) -> that date and time; "12:05 AM" / "12:05 PM" -> the next 00:05 / 12:05. The dated case is 3 days ahead, so
+# it never goes stale. Each case starts with no vendor-status.json. The dispatcher picks "the next h:mm" when it parses,
+# so am/pm accept the next occurrence as of the run's start or as of its end (the time may pass during the run).
+$lw = New-DispMain 'limword' $null
+$inv = [Globalization.CultureInfo]::InvariantCulture
+$fmtAt = { param([DateTime]$T) ([DateTimeOffset]::new($T)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", $inv) }
+$nextAt = { param([int]$H, [int]$M, [DateTime]$Ref) $t = $Ref.Date.AddHours($H).AddMinutes($M); if ($t -le $Ref) { $t = $t.AddDays(1) }; $t }
+$day = [DateTime]::Today.AddDays(3)
+$ord = if (($day.Day % 100) -in 11..13) { 'th' } else { switch ($day.Day % 10) { 1 { 'st' } 2 { 'nd' } 3 { 'rd' } default { 'th' } } }
+$dated = $day.ToString('MMM d', $inv) + $ord + ', ' + $day.ToString('yyyy', $inv) + ' 3:45 PM'
+foreach ($c in @(
+        @{ Name = 'later'; Reset = 'Try again later.' },
+        @{ Name = 'dated'; Reset = "Try again at $dated."; At = $day.AddHours(15).AddMinutes(45) },
+        @{ Name = 'am'; Reset = 'Try again at 12:05 AM.'; H = 0; M = 5 },
+        @{ Name = 'pm'; Reset = 'Try again at 12:05 PM.'; H = 12; M = 5 })) {
+    $n = "VS-DISP-LIMIT-WORDING-$($c.Name)"
+    Remove-Item -LiteralPath (Join-Path $lw.Main '.workflow/vendor-status.json') -Force -ErrorAction SilentlyContinue
+    $wt = New-DispWt $lw "limword-$($c.Name)"
+    $before = [DateTimeOffset]::Now
+    $r = Invoke-DispRun $lw $wt $null $null @{ FAKE_CODEX_MODE = 'limit'; FAKE_CODEX_LIMIT_RESET = $c.Reset }
+    $after = [DateTimeOffset]::Now
+    $st = Read-DispStatus $lw
+    $resetText = [string]$st.vendors.codex.reset_at
+    Check "$n Status: Blocked" (Get-DispField $r.Text 'Status') 'Blocked'
+    Check "$n vendor-status codex exhausted (limit)" "$($st.vendors.codex.state)/$($st.vendors.codex.class)" 'exhausted/limit'
+    if ($c.At) { Check "$n reset_at = that date and time (local)" $resetText (& $fmtAt $c.At) }
+    elseif ($c.Contains('H')) {
+        $expectBefore = & $fmtAt (& $nextAt $c.H $c.M $before.LocalDateTime)
+        $expectAfter = & $fmtAt (& $nextAt $c.H $c.M $after.LocalDateTime)
+        Check "$n reset_at = the next $($c.H.ToString('00')):$($c.M.ToString('00')) local" $resetText $(if ($resetText -eq $expectAfter) { $expectAfter } else { $expectBefore })
+    }
+    else {
+        # reset_at is written to the second; the window is [start + 60 min, end + 60 min], 5 s slack either side.
+        $lo = $before.AddMinutes(60).AddSeconds(-5)
+        $hi = $after.AddMinutes(60).AddSeconds(5)
+        $resetT = [DateTimeOffset]::MinValue
+        $ok = [DateTimeOffset]::TryParse($resetText, [ref]$resetT) -and $resetT -ge $lo -and $resetT -le $hi
+        Check "$n reset_at = now + cooldown_minutes.codex (60)" $(if ($ok) { 'in window' } else { "'$resetText' outside [$(& $fmtAt $lo.LocalDateTime), $(& $fmtAt $hi.LocalDateTime)]" }) 'in window'
+    }
+    Check "$n Summary: vendor exhausted until <reset_at>" (Get-DispField $r.Text 'Summary') "vendor exhausted until $(if ($resetText) { $resetText } else { '<no reset_at stored>' })"
+}
+Remove-Item -LiteralPath (Join-Path $lw.Main '.workflow/vendor-status.json') -Force -ErrorAction SilentlyContinue
 
 # ---- VS-STATUS-KEEP (AC15): the later reset_at wins across states. A run that ends unavailable (now + 60 min) while
 # another run set codex exhausted until later keeps that exhausted entry; an earlier one is replaced.

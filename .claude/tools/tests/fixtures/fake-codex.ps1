@@ -18,7 +18,10 @@ Environment:
   FAKE_CODEX_RECORD    folder: each call writes <nnn>-<kind>.argv.json, .stdin.txt and .pid
   FAKE_CODEX_MODE      ok (default) | invalid-json | limit | unauth | network | server | model | silent-fail |
                        startfail (the 2026-12-02 unelevated-sandbox stderr, no events, empty -o, exit 1) |
-                       startfail-other (an unclassified thread/start error, same shape)
+                       startfail-other (an unclassified thread/start error, same shape) |
+                       tree (starts a sleeping grandchild, Windows PowerShell with "fake-codex-grandchild" on its
+                       command line, writes its PID to <FAKE_CODEX_RECORD>/grandchild.pid, then goes on as ok)
+  FAKE_CODEX_LIMIT_RESET  limit mode: the reset sentence after the usage-limit text (default "Try again at 3:45 PM.")
   FAKE_CODEX_SANDBOX   leak (sandbox ignores the deny) | nomxc (sandbox fails when asked for windows.sandbox="mxc") |
                        testhost (a command other than the canary read cannot start inside the sandbox: the VSTest
                        loopback socket error, exit 1, the exe never runs)
@@ -151,6 +154,20 @@ if ($env:FAKE_CODEX_MODE -in 'startfail', 'startfail-other') {
     exit 1
 }
 
+# tree: a grandchild that outlives this script unless the whole process tree is killed. Its stdio is redirected so it
+# never holds the dispatcher's pipes open.
+if ($env:FAKE_CODEX_MODE -eq 'tree') {
+    $gpsi = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'))
+    foreach ($a in '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 300 # fake-codex-grandchild') { $gpsi.ArgumentList.Add($a) }
+    $gpsi.UseShellExecute = $false
+    $gpsi.CreateNoWindow = $true
+    $gpsi.RedirectStandardInput = $true
+    $gpsi.RedirectStandardOutput = $true
+    $gpsi.RedirectStandardError = $true
+    $grandchild = [Diagnostics.Process]::Start($gpsi)
+    if ($env:FAKE_CODEX_RECORD) { [IO.File]::WriteAllText((Join-Path $env:FAKE_CODEX_RECORD 'grandchild.pid'), [string]$grandchild.Id, $utf8) }
+}
+
 Write-Event @{ type = 'thread.started'; thread_id = $thread }
 Write-Event @{ type = 'turn.started' }
 
@@ -174,7 +191,7 @@ function Stop-Failed([string]$Message) {
 }
 
 switch ($env:FAKE_CODEX_MODE) {
-    'limit' { Stop-Failed ('You' + [char]0x2019 + 've hit your usage limit. Try again at 3:45 PM.') }
+    'limit' { Stop-Failed ('You' + [char]0x2019 + 've hit your usage limit. ' + $(if ($env:FAKE_CODEX_LIMIT_RESET) { $env:FAKE_CODEX_LIMIT_RESET } else { 'Try again at 3:45 PM.' })) }
     'unauth' { Stop-Failed 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.example.invalid/v1/responses' }
     'network' { Stop-Failed 'stream disconnected before completion: error sending request for url (https://api.example.invalid/v1/responses)' }
     'server' { Stop-Failed 'unexpected status 503 Service Unavailable: upstream connect error' }
