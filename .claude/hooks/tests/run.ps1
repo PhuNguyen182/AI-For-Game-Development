@@ -719,7 +719,16 @@ try {
     Invoke-Hook 'session-start.ps1' @{} | Out-Null
     Check 'session-start keeps an existing journal as it is' ([IO.File]::ReadAllText((Join-Path $proj '.workflow/debt.jsonl'))) "kept`n"
     [IO.File]::WriteAllBytes((Join-Path $proj '.workflow/debt.jsonl'), [byte[]]@())
-    Check 'session-start prints the Records line, ASCII' ($r.Out -match '(?m)^Records: backlog 0 open, framework backlog 0 open, debt 0 open, features 0 open\s*$') $true
+    # FW-0050: under load records.py stats can pass the hook's 3 s bound, and the hook then prints its designed timeout line.
+    # Only that exact line earns a retry (state unchanged: 0 open everywhere); any other output is judged as is.
+    $rRec = $r
+    $recTries = 1
+    while ($rRec.Out -match '(?m)^Records: unavailable - timed out after \d+ s\s*$' -and $recTries -lt 3) {
+        $rRec = Invoke-Hook 'session-start.ps1' @{}
+        $recTries++
+    }
+    if ($recTries -gt 1) { Observe 'session-start Records line: tries until stats answered inside its bound (FW-0050)' $recTries }
+    Check 'session-start prints the Records line, ASCII' ($rRec.Out -match '(?m)^Records: backlog 0 open, framework backlog 0 open, debt 0 open, features 0 open\s*$') $true
     Check 'session-start: ... and names the migrate command for the un-migrated feature file' ($r.Out -match "(?m)^Records: not migrated - 2 feature file\(s\) with a '- Status:' line\. Preview: \S+.* -I \.claude/skills/records/scripts/records\.py --root `"[^`"]+`" migrate --from-md --dry-run") $true
 
     # memory: capture (Stop hook) and the session-start status line, against a copy of mem.py
