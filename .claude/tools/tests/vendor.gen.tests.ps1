@@ -436,6 +436,19 @@ $amdCopy = Join-Path $lc 'AGENTS.md'; $amdKeep = [IO.File]::ReadAllBytes($amdCop
 [IO.File]::WriteAllText($amdCopy, ('x' * 24001), $genUtf8)
 $v2 = Invoke-CopyVerify $lc
 Check 'VS-AGENTS-SIZE verify FAILs on AGENTS.md > 24000 B' ($v2.Code -eq 1 -and $v2.Text -match 'FAIL  AGENTS\.md: 24001 B > 24000 B') $true
+# VS-AGENTS-SIZE-24000 (AC4): the cap itself passes. -File on AGENTS.md runs V2 with V1 as a warning only, so the size
+# check is the one in play; 24,001 B by the same route is the control. The whole-layer run fails V1 (hand-edited), never V2.
+[IO.File]::WriteAllText($amdCopy, ('x' * 24000), $genUtf8)
+Check 'VS-AGENTS-SIZE-24000 fixture is exactly 24000 B' ((Get-Item -LiteralPath $amdCopy).Length) 24000
+$v2e = Invoke-CopyVerify $lc @('-File', $amdCopy)
+Check 'VS-AGENTS-SIZE-24000 verify -File AGENTS.md at 24000 B: exit 0' $v2e.Code 0
+Check 'VS-AGENTS-SIZE-24000 verify -File: no size FAIL' ($v2e.Text -match 'AGENTS\.md: \d+ B > ') $false
+$v2w = Invoke-CopyVerify $lc
+Check 'VS-AGENTS-SIZE-24000 whole layer: no size FAIL' ($v2w.Text -match 'AGENTS\.md: \d+ B > ') $false
+Check 'VS-AGENTS-SIZE-24000 whole layer: every FAIL is V1 stale' (@($v2w.Text -split "`n" | Where-Object { $_ -match '^FAIL  ' -and $_ -notmatch '^FAIL  V1 vendor-sync -Check: STALE ' }) -join '; ') ''
+[IO.File]::WriteAllText($amdCopy, ('x' * 24001), $genUtf8)
+$v2f = Invoke-CopyVerify $lc @('-File', $amdCopy)
+Check 'VS-AGENTS-SIZE-24000 control: 24001 B by the same -File route exits 1 with the V2 line' ($v2f.Code -eq 1 -and $v2f.Text -match 'FAIL  AGENTS\.md: 24001 B > 24000 B') $true
 [IO.File]::WriteAllBytes($amdCopy, $amdKeep)
 
 # VL-PRIMITIVE-PLANT (AC4): a primitive in an exported skill's source.
@@ -466,6 +479,54 @@ Check 'VS-SKILL-EXPORT ${CLAUDE_SKILL_DIR} allowed in the source (exit 0)' $csv.
 $refOut = Join-Path $lc '.agents/skills/csharp-standards/references/code-style-and-layout.md'
 $link = [regex]::Match([IO.File]::ReadAllText($refOut), '\]\(([^)]*scripts/[^)]+)\)').Groups[1].Value
 Check 'VS-SKILL-EXPORT a link into scripts/ resolves to the .claude copy' ($link -and (Test-Path -LiteralPath (Join-Path (Split-Path $refOut) $link))) $true
+
+# VS-SKILL-DESC-1024 / -1025 (AC5): an exported skill's description + when_to_use at the 1,024-char cap and one over.
+# vendor-sync joins them with one space: description + ' ' + when_to_use is the exported length.
+$csOutPath = Join-Path $lc '.agents/skills/csharp-standards/SKILL.md'
+function Set-GenSkillDesc([int]$Total) {
+    $wtu = 'Use when ' + ('w' * 40)
+    $desc = 'Use ' + ('d' * ($Total - 1 - $wtu.Length - 4))
+    $t = $genUtf8.GetString($csKeep).Replace("`r`n", "`n")
+    $t = [regex]::Replace($t, '(?m)^description: .*$', { param($m) "description: $desc`nwhen_to_use: $wtu" })
+    [IO.File]::WriteAllText($csSrc, $t, $genUtf8)
+    return "$desc $wtu"
+}
+function Get-GenExportDesc([string]$Path) {
+    $v = [regex]::Match([IO.File]::ReadAllText($Path), '(?m)^description: (.*)$').Groups[1].Value
+    if (-not $v) { return '' }
+    return [string]($v | ConvertFrom-Json)
+}
+$want1024 = Set-GenSkillDesc 1024
+Check 'VS-SKILL-DESC-1024 fixture: description + space + when_to_use = 1024 chars' $want1024.Length 1024
+$d1 = Invoke-CopyGen $lc
+Check 'VS-SKILL-DESC-1024 generator accepts it (exit 0)' $d1.Code 0
+Check 'VS-SKILL-DESC-1024 exported description is the joined 1024 chars' ((Get-GenExportDesc $csOutPath) -ceq $want1024) $true
+$dv1 = Invoke-CopyVerify $lc @('-File', $csOutPath)
+Check 'VS-SKILL-DESC-1024 verify -File on the export: exit 0' $dv1.Code 0
+Check 'VS-SKILL-DESC-1024 verify -File on the export: no V3 description FAIL' ($dv1.Text -match 'description \d+ > 1024 chars') $false
+$exportBefore = Get-GenHash $csOutPath
+$null = Set-GenSkillDesc 1025
+$d2 = Invoke-CopyGen $lc
+Check 'VS-SKILL-DESC-1025 refused by the generator (exit 2)' $d2.Code 2
+Check 'VS-SKILL-DESC-1025 generator names the source and the length' ($d2.Text -match 'vendor-sync: error: \.claude/skills/csharp-standards/SKILL\.md: description with when_to_use is 1025 chars > 1024') $true
+Check 'VS-SKILL-DESC-1025 generator writes nothing' (Get-GenHash $csOutPath) $exportBefore
+Observe 'VS-SKILL-DESC-1025 refused by' "generator: vendor-sync exit $($d2.Code)"
+# The same boundary on verify's side (V3): an exported SKILL.md planted with a 1,024- and a 1,025-char description.
+function Set-GenExportDesc([int]$Len) {
+    $t = [regex]::Replace([IO.File]::ReadAllText($csOutPath), '(?m)^description: .*$', { param($m) 'description: "Use ' + ('v' * ($Len - 4)) + '"' })
+    [IO.File]::WriteAllText($csOutPath, $t, $genUtf8)
+}
+[IO.File]::WriteAllBytes($csSrc, $csKeep); Invoke-CopyGen $lc | Out-Null
+Set-GenExportDesc 1024
+$dv2 = Invoke-CopyVerify $lc @('-File', $csOutPath)
+Check 'VS-SKILL-DESC-V3-1024 verify -File on a 1024-char export: exit 0' $dv2.Code 0
+Check 'VS-SKILL-DESC-V3-1024 verify: no V3 description FAIL' ($dv2.Text -match 'description \d+ > 1024 chars') $false
+Set-GenExportDesc 1025
+$dv3 = Invoke-CopyVerify $lc @('-File', $csOutPath)
+Check 'VS-SKILL-DESC-V3-1025 verify -File on a 1025-char export: exit 1' $dv3.Code 1
+Check 'VS-SKILL-DESC-V3-1025 verify names it (V3)' ($dv3.Text -match 'FAIL  \.agents/skills/csharp-standards/SKILL\.md: description 1025 > 1024 chars \(V3\)') $true
+Invoke-CopyGen $lc | Out-Null
+Check 'VS-SKILL-DESC restored: -Check clean' (Invoke-CopyGen $lc @('-Check')).Code 0
 
 # VS-GEN-SECRET: an input holding a secret is refused whole.
 $wr = Join-Path $lc '.claude/vendors/worker-rules.md'; $wrKeep = [IO.File]::ReadAllBytes($wr)
@@ -504,6 +565,21 @@ Test-GenVendorsCase 'VS-ELIGIBILITY-LINT unknown role' { param($j) & $roleOn $j 
 Test-GenVendorsCase 'VL-ROLE-NOAGENT-fail no body' { param($j) $j.roles['general-purpose'].Remove('body') } "role 'general-purpose' has no agent file, so it needs tier and body"
 Test-GenVendorsCase 'VL-ROLE-NOAGENT-fail no tier' { param($j) $j.roles['general-purpose'].Remove('tier') } "role 'general-purpose' has no agent file, so it needs tier and body"
 Test-GenVendorsCase 'VL-ROLE-NOAGENT-fail missing body file' { param($j) $j.roles['general-purpose'].body = '.claude/vendors/roles/no-such-body.md' } "role 'general-purpose' body '.claude/vendors/roles/no-such-body.md' does not exist"
+
+# VS-ELIGIBILITY-ALL-<role> (AC6): every role the spec keeps on claude, made codex-eligible one at a time. The lists are
+# the spec's (AC6), never read from verify.ps1, so an entry dropped or misspelt there fails here.
+$specEditorOnly = 'playtest-tester', 'performance-qa-engineer', 'build-release-engineer', 'technical-artist', 'gameplay-engineer',
+    'ui-engineer', 'unity-performance-engineer', 'qa-automation-engineer', 'rd-engineer'
+$specAdvisers = 'product-owner', 'game-designer', 'monetization-designer'
+$specGates = 'code-reviewer', 'security-reviewer', 'qa-lead'
+$eligTable = @($specEditorOnly | ForEach-Object { , @($_, 'an Editor role') }) + @($specAdvisers | ForEach-Object { , @($_, 'an adviser') }) +
+    @($specGates | ForEach-Object { , @($_, 'a gate agent') })
+Check 'VS-ELIGIBILITY-ALL table holds 9 Editor-only roles, 3 advisers, 3 gate agents' $eligTable.Count 15
+foreach ($eligRow in $eligTable) {
+    $eligRole = $eligRow[0]
+    Check "VS-ELIGIBILITY-ALL-$eligRole fixture: the role has an agent file" (Test-Path -LiteralPath (Join-Path $lc ".claude/agents/$eligRole.md")) $true
+    Test-GenVendorsCase "VS-ELIGIBILITY-ALL-$eligRole" { param($j) & $roleOn $j $eligRole } "role '$([regex]::Escape($eligRole))' is $($eligRow[1]) and stays on claude, but codex is enabled"
+}
 
 # VL-SCHEMA-ENUM (AC6): the schema status enum against the agent-protocol Status: line.
 $sj = Join-Path $lc '.claude/vendors/envelope.schema.json'; $sjKeep = [IO.File]::ReadAllBytes($sj)
