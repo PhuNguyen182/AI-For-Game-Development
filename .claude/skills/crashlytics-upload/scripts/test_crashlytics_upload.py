@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,38 @@ def mapping_text(pg_id, body="com.example.Foo -> a.a:\n"):
     if pg_id:
         head += "# pg_map_id: %s\n# pg_map_hash: SHA-256 %s\n" % (pg_id, pg_id)
     return (head + body).encode()
+
+
+def elf(build_id, bits=64):
+    """A minimal little-endian ELF whose only program header is a PT_NOTE with a GNU build id."""
+    desc = bytes.fromhex(build_id)
+    note = struct.pack("<III", 4, len(desc), 3) + b"GNU\0" + desc
+    ident = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1, 1]) + b"\0" * 9
+    if bits == 64:
+        head = bytearray(ident + b"\0" * 48)
+        struct.pack_into("<Q", head, 32, 64)
+        struct.pack_into("<HH", head, 54, 56, 1)
+        ph = bytearray(56)
+        struct.pack_into("<I", ph, 0, 4)
+        struct.pack_into("<Q", ph, 8, 120)
+        struct.pack_into("<Q", ph, 32, len(note))
+    else:
+        head = bytearray(ident + b"\0" * 48)
+        struct.pack_into("<I", head, 28, 64)
+        struct.pack_into("<HH", head, 42, 32, 1)
+        ph = bytearray(32)
+        struct.pack_into("<I", ph, 0, 4)
+        struct.pack_into("<I", ph, 4, 96)
+        struct.pack_into("<I", ph, 16, len(note))
+    return bytes(head + ph) + note
+
+
+ID64 = "11" * 20
+ID32 = "22" * 20
+OTHER64 = "33" * 20
+OTHER32 = "44" * 20
+LIBS = {"arm64-v8a": elf(ID64), "armeabi-v7a": elf(ID32, bits=32)}
+OTHER_LIBS = {"arm64-v8a": elf(OTHER64), "armeabi-v7a": elf(OTHER32, bits=32)}
 
 
 class FakeSystem(cu.System):
@@ -139,21 +172,25 @@ class Base(unittest.TestCase):
              "unrelated": UNPRINTED} for app, pkg in clients]}), encoding="utf-8")
         return path
 
-    def aab(self, name="Game.aab", pg=MAP_A, build_id=AAB_ID, package=PKG, embedded=True, id_name=OLD_NAME, dex=b""):
+    def aab(self, name="Game.aab", pg=MAP_A, build_id=AAB_ID, package=PKG, embedded=True, id_name=OLD_NAME, dex=b"", libs=None):
         path = self.folder / name
         with zipfile.ZipFile(path, "w") as z:
             z.writestr("BundleConfig.pb", b"x")
             z.writestr("base/dex/classes.dex", dex)
+            for abi, data in (libs or {}).items():
+                z.writestr("base/lib/%s/libil2cpp.so" % abi, data)
             if embedded:
                 z.writestr(cu.EMBEDDED_MAP, mapping_text(pg))
         self.sys.builds[name] = {"package": package, "ids": {id_name: build_id} if build_id else {}}
         return path
 
-    def apk(self, name="Game.apk", dex=b"", build_id=APK_ID, package=PKG):
+    def apk(self, name="Game.apk", dex=b"", build_id=APK_ID, package=PKG, libs=None):
         path = self.folder / name
         with zipfile.ZipFile(path, "w") as z:
             z.writestr("classes.dex", b"dex\n035\0" + dex + b"\0tail")
             z.writestr("classes2.dex", b"dex\n035\0nothing")
+            for abi, data in (libs or {}).items():
+                z.writestr("lib/%s/libil2cpp.so" % abi, data)
         self.sys.builds[name] = {"package": package, "ids": {OLD_NAME: build_id} if build_id else {}}
         return path
 
@@ -162,10 +199,13 @@ class Base(unittest.TestCase):
         path.write_bytes(mapping_text(pg, body))
         return path
 
-    def symbols(self, name="Game-1.1.0-v7-IL2CPP.symbols.zip"):
+    def symbols(self, name="Game-1.1.0-v7-IL2CPP.symbols.zip", libs=None, suffix=".so", mtime=None):
         path = self.folder / name
         with zipfile.ZipFile(path, "w") as z:
-            z.writestr("arm64-v8a/libil2cpp.so", b"elf")
+            for abi, data in (libs or {"arm64-v8a": b"elf"}).items():
+                z.writestr("%s/libil2cpp%s" % (abi, suffix), data)
+        if mtime:
+            os.utime(path, (mtime, mtime))
         return path
 
     def cli(self, *args):
@@ -340,8 +380,8 @@ class Pairing(Base):
         code, out = self.cli(self.folder)
         self.assertEqual(code, 0, out)
         xml = self.sys.uploads[0]["files"]["resource.xml"].decode()
-        self.assertIn(AAB_ID, xml)
-        self.assertNotIn(APK_ID, xml)
+        self.assertIn(AAB_ID.replace("-", ""), xml)
+        self.assertNotIn(APK_ID.replace("-", ""), xml)
         self.assertIn("Game.apk", out)
         self.assertIn(APK_ID, out)
 
@@ -373,7 +413,7 @@ class Pairing(Base):
         loose = self.mapping()
         code, out = self.cli(loose)
         self.assertEqual(code, 0, out)
-        self.assertIn(AAB_ID, self.sys.uploads[0]["files"]["resource.xml"].decode())
+        self.assertIn(AAB_ID.replace("-", ""), self.sys.uploads[0]["files"]["resource.xml"].decode())
 
     def test_direct_mapping_matching_two_aabs_stops(self):
         self.aab("One.aab", build_id=APK_ID), self.aab("Two.aab")
@@ -400,7 +440,7 @@ class Pairing(Base):
         self.mapping()
         code, out = self.cli(apk)
         self.assertEqual(code, 0, out)
-        self.assertIn(APK_ID, self.sys.uploads[0]["files"]["resource.xml"].decode())
+        self.assertIn(APK_ID.replace("-", ""), self.sys.uploads[0]["files"]["resource.xml"].decode())
 
     def test_apk_verified_by_r8_marker(self):
         apk = self.apk(dex=('~~R8{"backend":"dex","pg-map-id":"%s"}' % MAP_A).encode())
@@ -483,7 +523,138 @@ class Pairing(Base):
         self.assertEqual(code, 0, out)
         xml = self.sys.uploads[0]["files"]["resource.xml"].decode()
         self.assertIn(new_id, xml)
-        self.assertNotIn(AAB_ID, xml)
+        self.assertNotIn(AAB_ID.replace("-", ""), xml)
+
+
+class SymbolPairing(Base):
+    def uploaded_zip(self):
+        found = [u["argv"][-1] for u in self.sys.uploads if "crashlytics:symbols:upload" in u["argv"]]
+        return found[0] if found else None
+
+    def test_elf_build_id_64_and_32(self):
+        self.assertEqual(cu.elf_build_id(elf(ID64)), ID64)
+        self.assertEqual(cu.elf_build_id(elf(ID32, bits=32)), ID32)
+
+    def test_elf_without_a_readable_note(self):
+        self.assertIsNone(cu.elf_build_id(b"elf"))
+        self.assertIsNone(cu.elf_build_id(elf(ID64)[:100]))
+        self.assertIsNone(cu.elf_build_id(b"\x7fELF" + b"\xff" * 200))
+
+    def test_the_zip_with_the_builds_id_is_chosen_among_several(self):
+        self.aab(libs=LIBS)
+        right = self.symbols(libs=LIBS, mtime=1_600_000_000)
+        self.symbols("Game-1.1.0-v8-IL2CPP.symbols.zip", libs=OTHER_LIBS)
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.uploaded_zip(), str(right))
+        self.assertIn("build id match", out)
+
+    def test_single_zip_of_another_build_is_refused(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs=OTHER_LIBS)
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+        self.assertIn(OTHER64, out)
+        self.assertIn(ID64, out)
+        self.assertNoUpload()
+
+    def test_only_mapping_still_works_next_to_a_foreign_zip(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs=OTHER_LIBS)
+        code, out = self.cli(self.folder, "--only", "mapping")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.sys.uploads), 1)
+
+    def test_one_matching_abi_is_not_enough(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs={"arm64-v8a": elf(ID64), "armeabi-v7a": elf(OTHER32, bits=32)})
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+        self.assertNoUpload()
+
+    def test_zip_missing_an_abi_of_the_build_is_refused(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs={"arm64-v8a": elf(ID64)})
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+
+    def test_sym_so_entries_are_read(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs=LIBS, suffix=".sym.so")
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertIn("build id match", out)
+
+    def test_several_matching_zips_take_the_newest(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs=LIBS, mtime=1_600_000_000)
+        newest = self.symbols("Game-1.1.0-v7-copy.symbols.zip", libs=LIBS, mtime=1_700_000_000)
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.uploaded_zip(), str(newest))
+
+    def test_single_unreadable_zip_is_used_and_marked(self):
+        self.aab(libs=LIBS)
+        self.symbols()
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertIn("UNVERIFIED", out)
+
+    def test_unreadable_zip_wins_over_a_foreign_one(self):
+        self.aab(libs=LIBS)
+        plain = self.symbols()
+        self.symbols("Game-1.1.0-v8-IL2CPP.symbols.zip", libs=OTHER_LIBS)
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.uploaded_zip(), str(plain))
+
+    def test_several_unreadable_zips_are_ambiguous(self):
+        self.aab(libs=LIBS)
+        self.symbols(), self.symbols("Game-1.1.0-v8-IL2CPP.symbols.zip")
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+        self.assertNoUpload()
+
+    def test_build_without_il2cpp_keeps_the_single_zip_rule(self):
+        self.aab()
+        only = self.symbols(libs=OTHER_LIBS)
+        code, out = self.cli(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.uploaded_zip(), str(only))
+
+    def test_direct_zip_selects_the_apk_it_belongs_to(self):
+        self.aab(libs=OTHER_LIBS)
+        self.apk(dex=("r8-map-id-" + MAP_A).encode(), libs=LIBS)
+        self.mapping()
+        chosen = self.symbols(libs=LIBS)
+        code, out = self.cli(chosen)
+        self.assertEqual(code, 0, out)
+        xml = self.sys.uploads[0]["files"]["resource.xml"].decode()
+        self.assertIn(APK_ID.replace("-", ""), xml)
+        self.assertEqual(self.uploaded_zip(), str(chosen))
+
+    def test_direct_zip_owned_by_aab_and_apk_takes_the_aab(self):
+        self.aab(libs=LIBS)
+        self.apk(libs=LIBS)
+        chosen = self.symbols(libs=LIBS)
+        code, out = self.cli(chosen)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Build:     Game.aab", out)
+
+    def test_direct_zip_owned_by_no_build_is_refused(self):
+        self.aab(libs=LIBS)
+        chosen = self.symbols(libs=OTHER_LIBS)
+        code, out = self.cli(chosen)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+        self.assertNoUpload()
+
+    def test_symbols_option_of_another_build_is_refused(self):
+        self.aab(libs=LIBS)
+        self.symbols(libs=LIBS)
+        wrong = self.symbols("Game-1.1.0-v8-IL2CPP.symbols.zip", libs=OTHER_LIBS)
+        code, out = self.cli(self.folder, "--symbols", wrong)
+        self.assertEqual(code, cu.EXIT_CHOICE, out)
+        self.assertNoUpload()
 
 
 class AppId(Base):
@@ -612,7 +783,8 @@ class Execution(Base):
         self.cli(self.folder)
         root = ET.fromstring(self.sys.uploads[0]["files"]["resource.xml"])
         values = {e.get("name"): e.text for e in root.findall("string")}
-        self.assertEqual(values, {NEW_NAME: AAB_ID, OLD_NAME: AAB_ID})
+        plain = AAB_ID.replace("-", "")
+        self.assertEqual(values, {NEW_NAME: plain, OLD_NAME: plain})
 
     def test_symbols_command(self):
         zip_path = self.symbols()
