@@ -247,7 +247,8 @@ function Get-BusyBranches([string]$Root) {
 function Find-WorktreePathProblem([string]$Full, [string]$Root) {
     $top = Get-NormPath $Root
     $home_ = Get-NormPath (Join-Path $top '.claude/worktrees')
-    if (-not (Test-Inside $Full $home_) -or $Full.Length -le $home_.Length) { return "not under $home_" }
+    $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if (-not $Full.StartsWith($home_ + [IO.Path]::DirectorySeparatorChar, $cmp)) { return "not under $home_" }
     for ($p = $Full; $p.Length -gt $top.Length; $p = Split-Path $p -Parent) {
         $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return "goes through a link: $p" }

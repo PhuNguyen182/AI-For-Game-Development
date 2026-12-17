@@ -27,7 +27,7 @@ $command = [string]$in.tool_input.command
 if ($command -match '(?i)\s-f\w*\s+["'']?[^\s"'']*lane-worktree\.ps1["'']?\s(?:[^\r\n;|&]*\s)?-cl') {
     $root = [string]$env:CLAUDE_PROJECT_DIR
     $atRoot = $root -and [string]::Equals([IO.Path]::GetFullPath($cwd).TrimEnd('\', '/'), [IO.Path]::GetFullPath($root).TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
-    if (-not $atRoot -or $command -match '(?i)(?:^|[;&|({\n]\s*)(?:cd|chdir|pushd|sl|Set-Location|Push-Location)\s|\s-wo?r?k') {
+    if (-not $atRoot -or $command -match '(?i)(?:^|[;&|({\n])\s*(?:cd|chdir|pushd|sl|Set-Location|Push-Location)\s|\s-(?:wd|wo\w*)[\s:][^\r\n;|&]*?\s-f\w*\s+["'']?[^\s"'']*lane-worktree\.ps1') {
         Block 'Blocked: lane-worktree.ps1 -Clean runs from the project root only (CLAUDE_PROJECT_DIR), with no cd in the command: elsewhere the relative path names an unreviewed copy of the script.'
     }
 }

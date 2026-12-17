@@ -558,6 +558,12 @@ try {
             Check "git-guard, ${tool}: -Clean after other options from a worktree cwd is blocked" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Slug s -Into main -Clean') 2
             Check "git-guard, ${tool}: -Clean from the project root is allowed" (GuardedAt $cleanRoot $cleanCmd) 0
             Check "git-guard, ${tool}: -Clean from the project root, trailing slash, is allowed" (GuardedAt "$cleanRoot/" $cleanCmd) 0
+            Check "git-guard, ${tool}: -Clean -Worktree from the project root is allowed" (GuardedAt $cleanRoot "$cleanCmd -Worktree `".claude/worktrees/a;.claude/worktrees/b`"") 0
+            Check "git-guard, ${tool}: -Clean -FeatureBranch -DryRun from the project root is allowed" (GuardedAt $cleanRoot "$cleanCmd -FeatureBranch -DryRun") 0
+            foreach ($wd in '-wd', '-WorkingDirectory', '-wo') {
+                Check "git-guard, ${tool}: -Clean under pwsh $wd is blocked" (GuardedAt $cleanRoot "pwsh -NoProfile $wd .claude/worktrees/s-t-a1 -File .claude/tools/lane-worktree.ps1 -Clean -Slug s -Into main") 2
+            }
+            Check "git-guard, ${tool}: -Clean behind a cd after leading whitespace is blocked" (GuardedAt $cleanRoot "  cd .claude/worktrees/s-t-a1 && $cleanCmd") 2
             Check "git-guard, ${tool}: -New from a worktree cwd is not this rule's" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -New -Slug s -Task t -Attempt 1 -Base HEAD') 0
         }
         Remove-Item Env:CLAUDE_PROJECT_DIR

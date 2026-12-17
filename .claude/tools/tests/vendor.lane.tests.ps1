@@ -533,7 +533,7 @@ $r = Invoke-LaneClean $fx @('-Worktree', $link)
 Check 'VS-LANE-CLEAN-explicit a link out of .claude/worktrees/ is a usage error (64)' ($r.Code -eq 64 -and $r.Text -match 'goes through a link') $true
 Check 'VS-LANE-CLEAN-explicit ... and the target survives' (Test-Path -LiteralPath (Join-Path $outside 'build/secret.local')) $true
 (Get-Item -LiteralPath $link -Force).Delete()
-# A worktree registered outside, its directory later swapped for nothing under a linked parent, stays out of reach.
+# A path below a linked parent directory inside .claude/worktrees/ is refused, even when the leaf does not exist.
 $realDir = Join-Path $tmp 'lane-c-explicit-realdir'
 New-Item -ItemType Directory -Force $realDir | Out-Null
 $linkParent = Join-Path $fx.Main '.claude/worktrees/via'
