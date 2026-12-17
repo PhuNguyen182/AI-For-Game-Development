@@ -370,8 +370,10 @@ foreach ($journalRel in $journals.Keys) {
 $seeded = [System.Collections.Generic.List[string]]::new()
 $seedKept = [System.Collections.Generic.List[string]]::new()
 if ($Mode -eq 'Install') {
-    foreach ($rel in 'CLAUDE.md', '.xerjignore', '.memory/sources.txt') {
-        $from = Join-Path $SourceRoot $rel
+    # Target path -> framework source. The framework root's own CLAUDE.md describes the framework, not a game.
+    $seeds = [ordered]@{ 'CLAUDE.md' = '.claude/skills/new-project/references/claude-md-template.md'; '.xerjignore' = '.xerjignore'; '.memory/sources.txt' = '.memory/sources.txt' }
+    foreach ($rel in $seeds.Keys) {
+        $from = Join-Path $SourceRoot $seeds[$rel]
         if (-not (Test-Path -LiteralPath $from)) { continue }
         if (Test-Path -LiteralPath (Join-Path $Target $rel)) { $seedKept.Add($rel) }
         else { Copy-ToTarget $rel $from; $seeded.Add($rel) }
