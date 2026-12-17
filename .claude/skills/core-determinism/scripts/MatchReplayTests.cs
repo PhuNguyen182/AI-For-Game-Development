@@ -18,8 +18,8 @@ namespace _Project.Scripts.Match.Tests.EditMode
         public void Replay_SameSeedAndInputs_SameHashEveryTick(uint seed)
         {
             IReadOnlyList<ReplayFrame> frames = ReplayFixtures.Frames(seed, TickCount);
-            ulong[] first = this.Run(seed, frames);
-            ulong[] second = this.Run(seed, frames);
+            ulong[] first = Run(seed, frames);
+            ulong[] second = Run(seed, frames);
 
             for (int tick = 0; tick < TickCount; tick++)
             {
@@ -32,7 +32,7 @@ namespace _Project.Scripts.Match.Tests.EditMode
         {
             IReadOnlyList<ReplayFrame> frames = ReplayFixtures.Frames(seed, TickCount);
             ulong[] golden = ReplayFixtures.GoldenHashes(seed);
-            ulong[] actual = this.Run(seed, frames);
+            ulong[] actual = Run(seed, frames);
 
             for (int tick = 0; tick < TickCount; tick++)
             {

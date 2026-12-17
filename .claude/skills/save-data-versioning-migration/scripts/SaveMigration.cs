@@ -21,7 +21,7 @@ namespace _Project.Scripts.Save.Core
 
         public object Apply(object source)
         {
-            return this.Migrate((TFrom)source);
+            return Migrate((TFrom)source);
         }
 
         protected abstract TTo Migrate(TFrom source);
@@ -39,8 +39,8 @@ namespace _Project.Scripts.Save.Core
                 throw new ArgumentException("Chain must have exactly one step per version gap.", nameof(steps));
             }
 
-            this._minSupportedVersion = minSupportedVersion;
-            this._steps = new ISaveMigration[steps.Count];
+            _minSupportedVersion = minSupportedVersion;
+            _steps = new ISaveMigration[steps.Count];
             for (int i = 0; i < steps.Count; i++)
             {
                 if (steps[i].FromVersion != minSupportedVersion + i)
@@ -48,16 +48,16 @@ namespace _Project.Scripts.Save.Core
                     throw new ArgumentException($"Step {i} must migrate from v{minSupportedVersion + i}.", nameof(steps));
                 }
 
-                this._steps[i] = steps[i];
+                _steps[i] = steps[i];
             }
         }
 
         public object MigrateToCurrent(object source, int fromVersion)
         {
             object current = source;
-            for (int i = fromVersion - this._minSupportedVersion; i < this._steps.Length; i++)
+            for (int i = fromVersion - _minSupportedVersion; i < _steps.Length; i++)
             {
-                current = this._steps[i].Apply(current);
+                current = _steps[i].Apply(current);
             }
 
             return current;
