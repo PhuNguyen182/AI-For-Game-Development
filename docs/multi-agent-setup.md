@@ -2,7 +2,7 @@
 
 Operator guide for the `multi-vendor-workers` feature. Readers: the main GD and engineers who maintain this framework.
 Sources: `.workflow/features/multi-vendor-workers.spec.md` (rev 2 + 2.1), its `decisions.csv` (D-001..D-025),
-`limitations.csv` (LIM-001..LIM-011) and `log.csv` (W5 live rows L-018..L-029), the probe reports (T0 and P4c) in
+`limitations.csv` (LIM-001..LIM-012) and `log.csv` (live rows L-018..L-037), the probe reports (T0 and P4c) in
 `.workflow/evidence/multi-vendor-workers/attempt-1/`, and the code under `.claude/`. Windows only so far: every live run
 was on Windows 11.
 
@@ -22,7 +22,7 @@ Everything below is built in code unless marked not built. How far each part is 
 | Level | Covers |
 |---|---|
 | Live probes (T0, real `codex-cli 0.172.0` on Windows 11) | stdin prompt + `--output-schema`; hooks firing under `exec` and the JSON deny; `.codex/rules` enforced at run time; no network and no `git commit` in a worktree sandbox; the user-config flags; the logged-out (401) and model-missing shapes; the MXC backend enforcing the read deny on a model-issued command (probe P4c) |
-| Live runs (W5, real Codex, MXC) | **Framework task:** Codex built `-Status -Json` in a worktree of this repo; applied; suites and `/verify-layer` passed (L-020). **C# end to end:** Codex wrote a Core rule + 8 NUnit cases in a temp game repo; host `dotnet test` 8/8 before and after `-Apply` (L-021); `code-reviewer` verdict Approve (reported by the main session). **D-020 deny at OS level:** a `.env` file entry and the `Library/` folder of the main checkout were access-denied, a control file readable (L-021). **Fallback:** after a usage-limit event (fake codex), a Claude `csharp-engineer` finished the step in the same worktree, 12/12 tests, `-Stray` working (L-022). **AC24:** a planted key written by Codex via `apply_patch` was blocked by the generated hook (L-025). **Rework:** review findings went back to Codex as a fresh exec with the earlier envelope (L-029). The deny canary passed on every run. |
+| Live runs (W5, real Codex, MXC) | **Framework task:** Codex built `-Status -Json` in a worktree of this repo; applied; suites and `/verify-layer` passed (L-020). **C# end to end:** Codex wrote a Core rule + 8 NUnit cases in a temp game repo; host `dotnet test` 8/8 before and after `-Apply` (L-021); `code-reviewer` verdict Approve (reported by the main session). **D-020 deny at OS level:** a `.env` file entry and the `Library/` folder of the main checkout were access-denied, a control file readable (L-021). **Fallback:** after a usage-limit event (fake codex), a Claude `csharp-engineer` finished the step in the same worktree, 12/12 tests, `-Stray` working (L-022). **AC24:** a planted key written by Codex via `apply_patch` was blocked by the generated hook (L-025). **Rework:** review findings went back to Codex as a fresh exec with the earlier envelope (L-029). **Review-r1 re-runs:** a worker `Done` whose sandbox-blocked `dotnet test` the dispatcher re-ran on the host: pass (L-037); the main-checkout hook launcher blocked a planted key while a tracked planted `pwsh.cmd` in the repo root never ran (L-036). The deny canary passed on every run. |
 | Fixture tests (VS and HK suites, fake codex, temp repos) | dispatcher outcome order, routing, vendor status (`-Status -Json`, held-handle locks), argv for exec and resume, resume origin check, test re-run placement, the sandbox-only `Partial` upgrade, protected paths, attach/timeout; `lane-worktree.ps1` apply and stray checks; `framework-sync.ps1` vendor files and `core.hooksPath` cases; the auto saver toggle and status line |
 | **Not live-verified** | a resume in the session's own worktree (`codex exec resume` ran live but only across worktrees, where it cannot write: L-026); the sandbox-only `Partial` → `Done` upgrade; macOS/Linux (Unix paths; the VS dispatcher part is Windows-only, LIM-011); `framework-sync.ps1` on a real game project; the auto toggle under a real Claude Code status line |
 | **Never triggered live** | a real Codex usage-limit event: its patterns come from strings in the Codex binary (probe P-d); the W5 fallback used a fake codex |
@@ -167,7 +167,7 @@ starts with `# where: host` or `# where: sandbox`.
 A host re-run executes worker-written code with the main session's own trust (spec Security row 12). Workers follow the
 worker rule **Sandbox-blocked test**: a runner the sandbox stops is one `not_verified` entry `Test-command blocked by the
 sandbox: <cause>`, not a fail. A `Partial` caused only by that becomes `Done` when the dispatcher's re-run passes
-(fixture-tested; in W5 the workers still returned `Partial` and the main session's host run was the verdict).
+(the host re-run gave a live `Done` in L-037; only the `Partial` → `Done` upgrade is still fixture-only).
 
 The envelope adds `Vendor:`, `Model:`, `Session:`, `Events:`, `Envelope-file:`, `Next-vendor:` and `Refused:` lines.
 Run files: `.workflow/evidence/<folder>/attempt-<n>/<role>-codex-<runId>/` (`context.json`, `events.jsonl`,
@@ -223,7 +223,7 @@ A crashed holder releases the lock with its handle; there is no age-based steal.
 | 7 | Total timeout | `Failed`, `worker timed out` | yes |
 | 8 | No valid envelope | `Failed`, `worker returned no valid envelope` | yes |
 | 9 | `changed` mismatch, path outside scope, test re-run fails | `Partial` | yes |
-| 10 | Otherwise | the worker's own status | per status |
+| 10 | Otherwise | the worker's own status; a `Partial` whose only open item is the sandbox-blocked Test-command is upgraded to `Done` when the dispatcher re-run passes | per status |
 
 `Blocked` for exhausted, off, unavailable, model retired or vendor busy is **neither an attempt nor a round**
 (`routing.md` → Stop rule).
@@ -406,6 +406,7 @@ from the target's `CLAUDE.md` (a dry run runs the source's copy against the targ
 | `model retired: <id>` | Codex no longer serves that model | `codex debug models` lists valid ids (no model call); update `tiers` or `chains` in `.claude/vendors/vendors.json`, run vendor-sync and `/verify-layer`. Vendor status is not changed. |
 | `vendor exhausted until <t>` | Codex usage limit | Wait, or follow `Next-vendor`. `-SetStatus codex=ok` clears it early. |
 | `vendor busy: 2 codex run(s) live` | `max_parallel` reached | `-Attach <runId>` on a live run, then dispatch again; or route to Claude |
+| every Codex hook call denied, project is a git submodule | the hook launcher and `vendor-hook.ps1` refuse a main checkout under a folder holding a `.git` (LIM-012) | use a normal clone of the project for Codex workers |
 | `codex not started: the generated Codex hooks are not confirmed (D-015)` | Generated files stale or hand-edited | `vendor-sync.ps1`, then dispatch again |
 | `worktree is dirty on attempt 1 without 'Partial state from'` | Leftovers in the worktree | New worktree, or add the `Partial state from` line when building on a partial result |
 | Worker `Partial` with `Test-command blocked by the sandbox: …` | The runner cannot start inside MXC (LIM-010) | Read the `dispatcher test re-run (host\|sandbox)` line in `Verified`: a pass turns such a `Partial` into `Done`. Otherwise run the test on the host after `-Apply`. |
