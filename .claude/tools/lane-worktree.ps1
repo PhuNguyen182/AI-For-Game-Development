@@ -329,6 +329,23 @@ function Test-Applied([string]$Root, [string]$Path, [string]$GitDir, [string]$He
     return New-Verdict 'keep' "no commit in $IntoName holds the applied change"
 }
 
+# First `.git` file or folder below a worktree root, ignored directories included; the root's own `.git` is skipped.
+# Links and junctions are listed, never entered. Returns a path, '' for none, or 'ERR:<reason>' when a directory cannot be read.
+function Find-NestedGit([string]$Root) {
+    $stack = [Collections.Generic.Stack[string]]::new()
+    $stack.Push($Root)
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        try { $items = @([IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos('*', [IO.SearchOption]::TopDirectoryOnly)) }
+        catch { return "ERR:cannot read $dir ($($_.Exception.Message))" }
+        foreach ($i in $items) {
+            if ($i.Name -ieq '.git') { if ($dir -ne $Root) { return $i.FullName }; continue }
+            if (($i.Attributes -band [IO.FileAttributes]::Directory) -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($i.FullName) }
+        }
+    }
+    return ''
+}
+
 # Whether one worktree may go: verdict 'merged' | 'applied' | 'keep'. Removes nothing.
 function Test-Worktree($Entry, $All, [string]$Root, [string]$Target, [string]$IntoName, [string]$LanePrefix) {
     if ($Entry.IsMain) { return New-Verdict 'keep' 'main checkout' }
@@ -349,6 +366,10 @@ function Test-Worktree($Entry, $All, [string]$Root, [string]$Target, [string]$In
         return New-Verdict 'keep' "directory is gone and HEAD $(Get-Short $Entry.Head) is not proven in $IntoName"
     }
     if ($Entry.Prunable) { return New-Verdict 'keep' 'git marks it prunable but the directory exists' }
+    # Before any removal proof: a repository inside an ignored directory is invisible to git status and the index.
+    $nested = Find-NestedGit $Entry.Path
+    if ($nested.StartsWith('ERR:')) { return New-Verdict 'keep' "nested repository scan failed: $($nested.Substring(4))" }
+    if ($nested) { return New-Verdict 'keep' "has a nested repository: $nested" }
     $rp = Invoke-Git $Entry.Path @('rev-parse', '--path-format=absolute', '--git-dir', '--show-toplevel')
     if ($rp.Code -ne 0) { return New-Verdict 'keep' "git cannot read it: $(Join-Err $rp.Err)" }
     $lines = @($rp.Out -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ })
@@ -557,7 +578,9 @@ try {
                     # One --force at most: git still refuses a locked worktree.
                     $rmArgs = @('worktree', 'remove') + @(if ($v.Action -eq 'applied') { '--force' }) + @('--', $e.Path)
                     $rm = Invoke-Git $main $rmArgs
-                    if ($rm.Code -ne 0) { Write-Output "Kept worktree: $($e.Path) (removal failed: $(Join-Err $rm.Err))"; $kept++; continue }
+                    if ($rm.Code -ne 0) { $still = @(Get-WorktreeList $main | Where-Object { $_.Path -eq $e.Path }).Count
+                        $state = if ($still) { 'it is still a registered worktree' } else { 'the directory remains and is no longer a registered worktree' }
+                        Write-Output "Kept worktree: $($e.Path) (removal failed: $(Join-Err $rm.Err); $state)"; $kept++; continue }
                     Write-Output "Removed worktree: $($e.Path) ($label, proof: $proof)"
                 }
                 $removed++; $gone += $e.Path
