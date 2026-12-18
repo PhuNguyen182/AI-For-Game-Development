@@ -54,6 +54,7 @@ CP1 direction (per Profile defaults) · CP2 spec or acceptance criteria (M, L) �
 - `/feature` CP2 and CP4 (M, L): `product-owner` always; `game-designer` when player-facing; `monetization-designer` when economy, ads or IAP are touched. S work and `/fix`: none.
 
 ## Dispatch
+- Reuse before building (`shared.md`): complex = M or L. Before CP2 dispatch `researcher` (research mode); the spec records the pick, or why none fits. A vendor or foundation choice → `/decide`. S work and `/fix`: no sweep.
 - Brief = goal, acceptance criteria, size + flag, profile, feature file path or bug id, files in scope, earlier agents' outputs, `mem q` hits that bear on it (id + path). Agents see only the brief and the disk; an adviser follow-up (`advisory-protocol`) also keeps its own earlier context.
 - One Editor-holding agent at a time. Read-only agents may run in parallel, and so may lane A agents (worktree, no Editor; `/feature` step 4). Never end your turn while a dispatch is still running — a headless session is not woken by it, and the agent dies holding the Editor. Lock refused (another session holds the Editor) → tell the main GD who holds it and end the turn; no retry loop.
 - An agent's `Next:` is a recommendation; you act on it. A technology choice (`Next: cto`) goes through `/decide`, never a bare `cto` dispatch.
