@@ -1,9 +1,9 @@
 # Multi-vendor workers: Claude lead, Codex workers
 
 Operator guide for the `multi-vendor-workers` feature. Readers: the main GD and engineers who maintain this framework.
-Sources: `.workflow/features/multi-vendor-workers.spec.md` (rev 2 + 2.1), its `decisions.csv` (D-001..D-025),
-`limitations.csv` (LIM-001..LIM-012) and `log.csv` (live rows L-018..L-037), the probe reports (T0 and P4c) in
-`.workflow/evidence/multi-vendor-workers/attempt-1/`, and the code under `.claude/`. Windows only so far: every live run
+Sources: `.workflow/features/multi-vendor-workers.spec.md` (rev 2 + 2.1), its `decisions.csv` (D-001..D-029),
+`limitations.csv` (LIM-001..LIM-025) and `log.csv` (live rows L-018..L-046), the probe reports (T0 and P4c) in
+`.workflow/evidence/multi-vendor-workers/attempt-1/`, the QA report in `attempt-2/qa-report.md`, and the code under `.claude/`. Windows only so far: every live run
 was on Windows 11.
 
 ## 1. Overview
@@ -33,7 +33,7 @@ Everything below is built in code unless marked not built. How far each part is 
 |---|---|---|
 | Windows build | `winver` (shows "OS Build 26100.xxxx") | Windows 11 24H2 build 26100.9278 or later (25H2: 26200.9278+). Workers run only on Codex's MXC sandbox backend (D-022), which needs it; no admin step. An older build gets `vendor unavailable: sandbox`. |
 | PowerShell 7 | `pwsh --version` | The dispatcher, `lane-worktree.ps1` and `vendor-sync.ps1` need pwsh 7. |
-| Install Codex CLI | `npm i -g @openai/codex` | The OpenAI standalone installer works too (the probes ran on it). Tested version: `codex-cli 0.172.0`. |
+| Install Codex CLI | `npm i -g @openai/codex` | The OpenAI standalone installer works too (the probes ran on it). Tested versions: `codex-cli 0.172.0` (build, probes) and `0.178.0` (QA live runs, model list and limit wording re-checked). |
 | Log in | `codex login` | Uses your ChatGPT subscription. No API key; nothing goes into the repo. |
 | Check | `codex login status` | Exit 0, `Logged in using ChatGPT`. The dispatcher runs the same check before every run. |
 | Hook trust | nothing | Handled per run (D-015). **Never run `codex exec --trust`**: it writes your personal `~/.codex/config.toml`. |
@@ -160,7 +160,7 @@ starts with `# where: host` or `# where: sandbox`.
 
 | Runner | Where |
 |---|---|
-| `dotnet test`, `dotnet vstest` | host: the VSTest testhost talks to its runner over loopback, which the network-off sandbox blocks (LIM-010) |
+| `dotnet test`, `dotnet vstest` | host: the VSTest testhost talks to its runner over loopback, which the network-off sandbox blocked on 0.172 (it ran on 0.178; the host stays the verdict, LIM-010, FW-0083) |
 | an exe under `WindowsApps` (Store `pwsh`, app aliases) | host |
 | anything else | `codex sandbox` with the run's deny profile; on the host once if the sandbox could not start the runner |
 | no `codex sandbox` | host |
@@ -360,7 +360,10 @@ notes. The W5 notes are in `.workflow/evidence/multi-vendor-workers/usage/notes.
 - **LIM-004 — your personal `~/.codex/AGENTS.md` reaches every worker.** No flag disables it. `AGENTS.md` worker rules say they override user-level instructions, and the schema and post-checks still apply (D-018).
 - **LIM-006 — rework loses session context across worktrees** (§7 Rework).
 - **LIM-008 — Codex hook input is detected by `turn_id`.** If Claude Code ever sends `turn_id`, its writes read as Codex and are blocked (fails closed; `FRAMEWORK_HOOK_VENDOR=claude` overrides).
-- **LIM-010 — inside MXC, Store `pwsh` and the VSTest testhost cannot run.** Workers report those tests as not verified; the dispatcher's or the main session's host run is the verdict.
+- **LIM-010 — inside MXC, Store `pwsh` may not start; the VSTest testhost failed on 0.172 but ran on 0.178.** Either way the dispatcher's host re-run is the verdict.
+- **LIM-009 — `.githooks/*` committed from Windows are recorded as 100644** in a game project, so mac/Linux clones skip the native hooks until `git add --chmod=+x .githooks/*` runs once (§12; framework-sync fix filed).
+- **LIM-022 — no real Codex usage-limit event has been seen.** Detection is tested with a fake codex; the 0.178 binary still holds every phrase the patterns match. If a real limit returns `Failed` instead of `Blocked … exhausted`, copy its wording into `limit_patterns.codex`.
+- **LIM-024 — the vendor layer has never been synced into a real game project.** Run `framework-sync -DryRun`, then one supervised sync, before updating the others.
 - **The rest of your home folder stays readable** to a worker (other projects, for example): the deny covers only the paths listed above (probe P4).
 - **`~/.codex/sessions/` keeps every worker's full prompt and transcript** outside the repo. Never copy it into the repo.
 - **Worker code runs on the host** in every `dotnet test` re-run and whenever the sandbox cannot start the runner; the same trust as the main session's own test run.
@@ -435,7 +438,7 @@ from the target's `CLAUDE.md` (a dry run runs the source's copy against the targ
 | `worktree is dirty on attempt 1 without 'Partial state from'` | Leftovers in the worktree | New worktree, or add the `Partial state from` line when building on a partial result |
 | Worker `Partial` with `Test-command blocked by the sandbox: …` | The runner cannot start inside MXC (LIM-010) | Read the `dispatcher test re-run (host\|sandbox)` line in `Verified`: a pass turns such a `Partial` into `Done`. Otherwise run the test on the host after `-Apply`. |
 | Worker cannot launch Store `pwsh` inside MXC (FW-0076) | A WindowsApps exe; seen failing in one W5 run (L-020), working in another (L-025) | Nothing for the worker run; the dispatcher re-runs WindowsApps exes on the host. A non-Store pwsh install avoids it. |
-| `dotnet test` in the worker times out or the testhost cannot connect (FW-0077) | VSTest testhost needs loopback; the sandbox network is off | Expected; the `dotnet test` re-run always goes to the host |
+| `dotnet test` in the worker times out or the testhost cannot connect (FW-0077) | VSTest testhost needs loopback; the sandbox network is off (seen on 0.172; 0.178 ran it) | Expected; the `dotnet test` re-run always goes to the host |
 | `Blocked: vendor-hook.ps1 runs from inside the linked worktree …` | A hook launched a worktree copy of `vendor-hook.ps1` | Regenerate `.codex/hooks.json` with `vendor-sync.ps1` in the main checkout |
 | `Route: none - claude stop` | `claude=stop` | Wait for the Claude reset, then `-SetStatus claude=ok` |
 | `vendor-status.json is unreadable` | Corrupt status file | `-SetStatus codex=ok` rewrites it, or delete it |
@@ -445,7 +448,7 @@ from the target's `CLAUDE.md` (a dry run runs the source's copy against the targ
 ## 14. References
 
 - Spec and plan: `.workflow/features/multi-vendor-workers.spec.md`, `.workflow/features/multi-vendor-workers.plan.md`
-- Decisions, limitations and live log: `.workflow/features/multi-vendor-workers/decisions.csv` (D-001..D-025), `limitations.csv` (LIM-001..LIM-011), `log.csv`
+- Decisions, limitations and live log: `.workflow/features/multi-vendor-workers/decisions.csv` (D-001..D-029), `limitations.csv` (LIM-001..LIM-025), `log.csv`
 - Probe reports: `.workflow/evidence/multi-vendor-workers/attempt-1/probe-*.md` (MXC backend: `probe-P4c.md`)
 - Rules: `.claude/rules/routing.md` (Dispatch, Stop rule), `.claude/rules/shared.md`, `.claude/vendors/worker-rules.md`
 - Code: `.claude/tools/dispatch-external.ps1`, `.claude/tools/lane-worktree.ps1`, `.claude/tools/vendor-sync.ps1`, `.claude/tools/framework-sync.ps1`, `.claude/agents/external-worker.md`, `.claude/vendors/vendors.json`

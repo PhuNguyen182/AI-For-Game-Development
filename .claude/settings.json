@@ -207,6 +207,13 @@
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/session-start.ps1\"; exit $LASTEXITCODE",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/graph-update.ps1\"; exit $LASTEXITCODE",
+            "async": true,
+            "timeout": 15
           }
         ]
       }
@@ -634,6 +641,13 @@
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/memory-capture.ps1\"; exit $LASTEXITCODE",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/graph-update.ps1\"; exit $LASTEXITCODE",
+            "async": true,
+            "timeout": 15
           }
         ]
       }

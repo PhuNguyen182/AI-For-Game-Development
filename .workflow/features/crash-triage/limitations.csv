@@ -1,0 +1,7 @@
+id,date,text,accepted_by,mirrored
+LIM-001,2026-12-17,"Not reviewed: main GD ordered the merge without the review or security gate, risk flag PII was set",main GD,
+LIM-002,2026-12-17,"Not QA'd beyond unit tests, live read-only pulls, dry-runs and a Unity compile",main GD,
+LIM-003,2026-12-17,"crashlytics-upload has never performed a real upload, main GD ordered write only",main GD,
+LIM-004,2026-12-17,Unity post-build template compiles but its trigger has never run on a real AAB build,main GD,
+LIM-005,2026-12-17,"iOS dSYM upload has unit tests only, not run on macOS",main GD,
+LIM-006,2026-12-17,crash-triage pulls at most 100 issues per error type; Night99 hits the cap on ANR,main GD,

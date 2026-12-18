@@ -113,6 +113,8 @@ __pycache__/
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
 .claude/worktrees/
+# graphify output: generated, rebuilt per machine (skill code-search)
+graphify-out/
 .workflow/editor.lock
 .workflow/rounds.json
 .workflow/rounds.pending-*.json
@@ -124,6 +126,8 @@ __pycache__/
 .workflow/records.db*
 .workflow/ledger.db*
 .workflow/ledger.corrupt-*.db*
+# Crashlytics dataset, reports and sample events (skill crash-triage): production data, local only.
+.workflow/crashlytics/
 
 # Signing material and credentials never enter git; the pre-commit and pre-push hooks refuse them too
 # (rule core.md -> Security). Reference a credential id or a secret store instead.
@@ -151,6 +155,10 @@ id_rsa*
 .workflow/evidence/**/*.ips
 .workflow/evidence/**/*.crash
 .workflow/evidence/**/*.txt
+# Throwaway check scripts a run leaves beside its evidence; the .md report records what they did.
+.workflow/evidence/**/*.py
+.workflow/evidence/**/*.ps1
+.workflow/evidence/**/*.sh
 # External-worker runs (dispatch-external.ps1): event streams, envelopes, patches and logs stay local like the dumps
 # above; the vendor status file, run pointers, brief files and a worker's temp folder are per-machine state.
 .workflow/evidence/**/*.jsonl

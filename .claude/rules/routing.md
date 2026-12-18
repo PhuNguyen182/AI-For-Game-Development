@@ -6,6 +6,7 @@
 | Question, explanation | Answer, or one read-only agent |
 | Git task | `git-expert` |
 | CI/CD pipeline, failed CI run | `ci-cd-engineer` |
+| Pull, list or rank production Crashlytics reports, or work on a `CR-###` from them | `/crash-triage` (root cause of a crash or trace already in hand: next row) |
 | Crash/ANR from production telemetry | `crash-anr-investigator`, then `/fix` step 1 with its return as evidence (test device: `/investigate-device-crash`) |
 | Bug | `/fix` at any size (size sets attempts and the gate offer only) |
 | Audit existing code | `/review` |

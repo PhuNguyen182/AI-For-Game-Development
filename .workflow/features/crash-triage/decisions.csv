@@ -1,0 +1,7 @@
+id,date,kind,decision,cost
+D-001,2026-12-17,decision,"CP1: n/a (direction given). CP2 approved as the plan-mode plan: size M, risk flag PII, separate dataset, impact scoring, gitignored local reports, read-only on Crashlytics.",No architect spec or adviser notes before build
+D-002,2026-12-17,decision,Work in a separate worktree from main; the shared checkout stays on multi-vendor-workers.,Merge into main later is a separate step
+D-003,2026-12-17,decision,"Main GD during build: do not fix any crash. This feature builds the tool only; no game code is changed, verification stops at the investigator return at most.",The /fix hand-off is not exercised end to end
+D-004,2026-12-17,decision,"Change 1 and 2 ordered directly by main GD (upload command, Unity post-build template); built without a second CP2.",No architect rating of the change
+D-005,2026-12-17,decision,"Main GD during build: write only, do not upload anything to Firebase.",The real upload path and the Unity script stay unverified against Firebase until the main GD runs them
+D-006,2026-12-17,decision,"Main GD: tiers are measured against the top FATAL or ANR score, and FATAL/ANR rank above non-fatals. Done in commit 573d899, 117 tests, live re-pull on both games.",Supersedes the top-score rule of spec criterion 4
