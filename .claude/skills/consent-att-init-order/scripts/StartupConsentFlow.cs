@@ -10,59 +10,59 @@ private bool _isAttResolved;
 private void OnConsentInfoUpdated(FormError error)
 {
     // Returning player: stored consent may already allow ads; ad config was set in step (a).
-    this.TryStartAds();
-    ConsentForm.LoadAndShowConsentFormIfRequired(this.OnConsentFormDone);
+    TryStartAds();
+    ConsentForm.LoadAndShowConsentFormIfRequired(OnConsentFormDone);
 }
 
 private void OnConsentFormDone(FormError error)
 {
     // Form closed (or none was required): the app is active again, so ATT may be requested now.
-    this.RequestAttThen(this.OnAttResolved);
+    RequestAttThen(OnAttResolved);
 }
 
 private void OnAttResolved()
 {
-    this._isAttResolved = true;
-    this.ContinueStartupAsync().Forget(this.OnStartupFailed);
+    _isAttResolved = true;
+    ContinueStartupAsync().Forget(OnStartupFailed);
 }
 
 private async UniTask ContinueStartupAsync()
 {
     // Step (d): no Firebase static before the dependency gate (DependencyStatus.Available).
-    bool isFirebaseAvailable = await this._firebaseBootstrap.InitializeAsync(this._lifetimeToken);
+    bool isFirebaseAvailable = await _firebaseBootstrap.InitializeAsync(_lifetimeToken);
     if (isFirebaseAvailable)
     {
         // Consent types from their own sources (SKILL.md step 3(d)), never CanRequestAds().
-        this.ApplyFirebaseConsent();
+        ApplyFirebaseConsent();
     }
 
-    this.TryStartAds();
+    TryStartAds();
 }
 
 private void TryStartAds()
 {
-    if (this._isAdsStarted || !this._isAttResolved || !ConsentInformation.CanRequestAds())
+    if (_isAdsStarted || !_isAttResolved || !ConsentInformation.CanRequestAds())
         return;
 
-    this._isAdsStarted = true;
+    _isAdsStarted = true;
 
     // Step (e): ad-network consent signals before the first ad SDK call.
-    this.ApplyAdConsentSignals();
-    this.InitializeAds();
+    ApplyAdConsentSignals();
+    InitializeAds();
 }
 
 private void OnPrivacyOptionsClicked()
 {
-    ConsentForm.ShowPrivacyOptionsForm(this.OnPrivacyOptionsClosed);
+    ConsentForm.ShowPrivacyOptionsForm(OnPrivacyOptionsClosed);
 }
 
 private void OnPrivacyOptionsClosed(FormError error)
 {
     // A withdrawal stops Analytics and reaches the ad networks in this session; Crashlytics stops next launch.
-    if (this._firebaseBootstrap.IsAvailable)
+    if (_firebaseBootstrap.IsAvailable)
     {
-        this.ApplyFirebaseConsent();
+        ApplyFirebaseConsent();
     }
 
-    this.ApplyAdConsentSignals();
+    ApplyAdConsentSignals();
 }

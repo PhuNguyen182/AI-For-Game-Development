@@ -37,7 +37,7 @@ Synthesized from the stack pages listed in [sender-identity-per-stack.md](sender
 
 | Case | Reply |
 |---|---|
-| Predicted action refused | Authoritative state of the affected entity, to the sender only. NGO: a server-written `NetworkVariable` already carries it; otherwise `[Rpc(SendTo.SpecifiedInParams)]` called with `this.RpcTarget.Single(sender, RpcTargetUse.Temp)` (cached target: never store it). NfE: the next snapshot of the predicted ghost corrects it, no message. MagicOnion: the method's return value or a `Client` receiver call |
+| Predicted action refused | Authoritative state of the affected entity, to the sender only. NGO: a server-written `NetworkVariable` already carries it; otherwise `[Rpc(SendTo.SpecifiedInParams)]` called with `RpcTarget.Single(sender, RpcTargetUse.Temp)` (cached target: never store it). NfE: the next snapshot of the predicted ghost corrects it, no message. MagicOnion: the method's return value or a `Client` receiver call |
 | Request with a result | A closed enum reason code plus the authoritative value the request was about |
 | Unknown, hidden or not-owned target | One shared code (`NotAllowed`): distinct codes let a client probe for entities it cannot see |
 | Never in a reply | Values the sender cannot already see (other players' hidden state, RNG seed or draws, enemy cooldowns), exception text, stack traces, internal ids |

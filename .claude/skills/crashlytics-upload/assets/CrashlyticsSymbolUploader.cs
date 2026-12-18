@@ -4,7 +4,9 @@
 // Needs: Android Build Support (its OpenJDK and bundletool are used), the `firebase` CLI on PATH, and
 // google-services.json somewhere under Assets/. Symbols also need Unity to write a *.symbols.zip next to the .aab.
 //
-// Automatic: after a successful Android build whose output is .aab. Turn off: Tools > Crashlytics > Auto Upload After AAB Build.
+// Automatic: after a successful, non-development Android build whose output is .aab. The symbols zip is matched to the .aab by
+// the GNU build id of libil2cpp.so and waited for, because Unity writes it after the .aab.
+// Turn off: Tools > Crashlytics > Auto Upload After AAB Build.
 // Manual: Tools > Crashlytics > Upload Existing AAB...
 // Batchmode (-batchmode): no automatic upload. A -quit build leaves no Editor loop to run it from, so it logs one
 // line and does nothing; upload from a separate CI step.
@@ -19,6 +21,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditor.Build;
@@ -72,6 +75,11 @@ namespace CrashlyticsSymbolUpload
             if (!EditorPrefs.GetBool(EnabledKey, true))
             {
                 Debug.Log(LogPrefix + "auto upload is off (" + AutoMenu + ").");
+                return;
+            }
+            if ((report.summary.options & BuildOptions.Development) != 0)
+            {
+                Debug.Log(LogPrefix + "development build: nothing is uploaded automatically. Use " + ManualMenu);
                 return;
             }
             if (Application.isBatchMode)
@@ -272,6 +280,12 @@ namespace CrashlyticsSymbolUpload
             private const string PathVariable = "PATH";
             private const string JavaHomeVariable = "JAVA_HOME";
             private const int OutputTailLength = 2000;
+            private const int ElfHeadLength = 1 << 20;
+            private const int SymbolsPollMilliseconds = 5000;
+            private static readonly TimeSpan s_symbolsTimeout = TimeSpan.FromMinutes(20);
+            private static readonly Regex s_buildLib = new Regex("^base/lib/(?<abi>[^/]+)/libil2cpp\\.so$");
+            private static readonly Regex s_symbolsLib = new Regex("^(?<abi>[^/]+)/libil2cpp(\\.sym)?\\.so(\\.dbg|\\.sym)?$");
+            private static volatile bool s_isReloading;
 
             private static readonly string[] s_idNames = { FirebaseIdName, LegacyIdName };
             private static readonly Regex s_idShape = new Regex("^[0-9a-fA-F][0-9a-fA-F-]{15,63}$");
@@ -295,6 +309,7 @@ namespace CrashlyticsSymbolUpload
 
             public static void KillRunningProcess()
             {
+                s_isReloading = true;
                 lock (s_processLock)
                 {
                     if (s_process is null)
@@ -389,8 +404,10 @@ namespace CrashlyticsSymbolUpload
 
                 string resourceFile = Path.Combine(work, "resource.xml");
                 StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+                // The upload endpoint answers 400 to a dashed UUID.
+                string uploadId = id.Replace("-", string.Empty);
                 foreach (string name in new[] { FirebaseIdName, idName }.Distinct())
-                    xml.Append("  <string name=\"").Append(name).Append("\" translatable=\"false\">").Append(id).Append("</string>\n");
+                    xml.Append("  <string name=\"").Append(name).Append("\" translatable=\"false\">").Append(uploadId).Append("</string>\n");
                 xml.Append("</resources>\n");
                 File.WriteAllText(resourceFile, xml.ToString(), new UTF8Encoding(false));
 
@@ -401,22 +418,167 @@ namespace CrashlyticsSymbolUpload
 
             private void UploadSymbols(string firebase, string appId, string work, List<string> done, List<string> failed)
             {
-                string folder = Path.GetDirectoryName(AabPath);
-                string[] zips = Directory.GetFiles(folder, SymbolsPattern)
-                    .Where(path => File.GetLastWriteTimeUtc(path) >= SymbolsNotBeforeUtc)
-                    .ToArray();
-                if (zips.Length == 0)
+                string zip;
+                try
                 {
-                    Debug.LogWarning(LogPrefix + "no " + SymbolsPattern + " for this build in " + folder + "; skipping native symbols.");
+                    zip = WaitForSymbolsZip();
+                }
+                catch (UploadException exception)
+                {
+                    failed.Add("symbols: " + exception.Message);
                     return;
                 }
-                if (zips.Length > 1)
+                if (zip is null)
                 {
-                    failed.Add("symbols: several archives could belong to this build, none was uploaded:\n  " + string.Join("\n  ", zips));
+                    Debug.LogWarning(LogPrefix + "no " + SymbolsPattern + " for this build in " + Path.GetDirectoryName(AabPath) + "; skipping native symbols.");
                     return;
                 }
-                Debug.Log(LogPrefix + "uploading native symbols from " + Path.GetFileName(zips[0]) + " (this can take several minutes)...");
-                Firebase(firebase, work, "symbols", done, failed, "crashlytics:symbols:upload", "--app=" + appId, zips[0]);
+                Debug.Log(LogPrefix + "uploading native symbols from " + Path.GetFileName(zip) + " (this can take several minutes)...");
+                Firebase(firebase, work, "symbols", done, failed, "crashlytics:symbols:upload", "--app=" + appId, zip);
+            }
+
+            // Polls after a build and looks once for a manual upload.
+            // Unity writes the symbols zip after the .aab, and a rebuild leaves the previous zip in place until then.
+            private string WaitForSymbolsZip()
+            {
+                Dictionary<string, string> wanted = ReadIl2CppBuildIds(AabPath, s_buildLib);
+                bool isAfterBuild = SymbolsNotBeforeUtc != DateTime.MinValue;
+                DateTime deadline = DateTime.UtcNow + (isAfterBuild ? s_symbolsTimeout : TimeSpan.Zero);
+                bool hasAnnounced = false;
+                while (true)
+                {
+                    string zip = FindSymbolsZip(wanted, out string refusal);
+                    if (zip is not null)
+                        return zip;
+                    if (DateTime.UtcNow >= deadline || s_isReloading)
+                        return refusal is null ? null : throw new UploadException(refusal);
+                    if (!hasAnnounced)
+                        Debug.Log(LogPrefix + "waiting for Unity to write the symbols zip of this build...");
+                    hasAnnounced = true;
+                    Thread.Sleep(SymbolsPollMilliseconds);
+                }
+            }
+
+            // Returns the archive whose libil2cpp.so is the one in the .aab.
+            // An archive of another build uploads fine and symbolicates nothing, so it is never picked.
+            private string FindSymbolsZip(Dictionary<string, string> wanted, out string refusal)
+            {
+                refusal = null;
+                List<string> matching = new List<string>();
+                List<string> foreign = new List<string>();
+                List<string> unverifiable = new List<string>();
+                foreach (string path in Directory.GetFiles(Path.GetDirectoryName(AabPath), SymbolsPattern))
+                {
+                    if (!IsCompleteZip(path))
+                        continue;
+                    Dictionary<string, string> found = ReadIl2CppBuildIds(path, s_symbolsLib);
+                    if (wanted.Count > 0 && found.Count > 0)
+                    {
+                        bool isSame = wanted.All(pair => found.TryGetValue(pair.Key, out string id) && id == pair.Value);
+                        (isSame ? matching : foreign).Add(path);
+                    }
+                    else if (File.GetLastWriteTimeUtc(path) >= SymbolsNotBeforeUtc)
+                        unverifiable.Add(path);
+                }
+
+                if (matching.Count > 0)
+                    return matching.OrderByDescending(File.GetLastWriteTimeUtc).First();
+                if (unverifiable.Count == 1)
+                    return unverifiable[0];
+                if (unverifiable.Count > 1)
+                    refusal = "several archives could belong to this build, none was uploaded:\n  " + string.Join("\n  ", unverifiable);
+                else if (foreign.Count > 0)
+                    refusal = "every " + SymbolsPattern + " next to the .aab is from another build (libil2cpp.so build id differs), none was uploaded:\n  " + string.Join("\n  ", foreign);
+                return null;
+            }
+
+            private static bool IsCompleteZip(string path)
+            {
+                try
+                {
+                    using (FileStream file = File.OpenRead(path))
+                    using (ZipArchive archive = new ZipArchive(file, ZipArchiveMode.Read))
+                        return archive.Entries.Count > 0;
+                }
+                catch (Exception exception) when (exception is IOException || exception is InvalidDataException || exception is UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            }
+
+            /// <summary>ABI to GNU build id of libil2cpp.so. Empty when the file has none that can be read.</summary>
+            private static Dictionary<string, string> ReadIl2CppBuildIds(string path, Regex entryName)
+            {
+                Dictionary<string, string> ids = new Dictionary<string, string>();
+                try
+                {
+                    using (FileStream file = File.OpenRead(path))
+                    using (ZipArchive archive = new ZipArchive(file, ZipArchiveMode.Read))
+                    {
+                        foreach (ZipArchiveEntry entry in archive.Entries)
+                        {
+                            Match match = entryName.Match(entry.FullName);
+                            if (!match.Success || ids.ContainsKey(match.Groups["abi"].Value))
+                                continue;
+                            byte[] head = new byte[(int)Math.Min(entry.Length, ElfHeadLength)];
+                            int length = 0;
+                            using (Stream stream = entry.Open())
+                            {
+                                int read;
+                                while (length < head.Length && (read = stream.Read(head, length, head.Length - length)) > 0)
+                                    length += read;
+                            }
+                            string id = ReadElfBuildId(head, length);
+                            if (id is not null)
+                                ids[match.Groups["abi"].Value] = id;
+                        }
+                    }
+                }
+                catch (Exception exception) when (exception is IOException || exception is InvalidDataException || exception is UnauthorizedAccessException)
+                {
+                    ids.Clear();
+                }
+                return ids;
+            }
+
+            // Reads the GNU build id note.
+            // The note sits next to the program headers, so the head of a 1 GB library is enough.
+            private static string ReadElfBuildId(byte[] data, int length)
+            {
+                if (length < 64 || data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' || data[5] != 1)
+                    return null;
+                bool is64 = data[4] == 2;
+                long table = is64 ? BitConverter.ToInt64(data, 32) : BitConverter.ToUInt32(data, 28);
+                int size = BitConverter.ToUInt16(data, is64 ? 54 : 42);
+                int count = BitConverter.ToUInt16(data, is64 ? 56 : 44);
+                for (int i = 0; i < count; i++)
+                {
+                    long header = table + ((long)i * size);
+                    if (header < 0 || header + (is64 ? 40 : 20) > length)
+                        return null;
+                    int h = (int)header;
+                    if (BitConverter.ToUInt32(data, h) != 4)
+                        continue;
+                    long at = is64 ? BitConverter.ToInt64(data, h + 8) : BitConverter.ToUInt32(data, h + 4);
+                    long size64 = is64 ? BitConverter.ToInt64(data, h + 32) : BitConverter.ToUInt32(data, h + 16);
+                    if (at < 0 || at > length || size64 < 0)
+                        continue;
+                    long end = Math.Min(at + Math.Min(size64, length), length);
+                    while (at + 12 <= end)
+                    {
+                        int p = (int)at;
+                        long namesz = BitConverter.ToUInt32(data, p);
+                        long descsz = BitConverter.ToUInt32(data, p + 4);
+                        uint type = BitConverter.ToUInt32(data, p + 8);
+                        long desc = at + 12 + ((namesz + 3) & ~3L);
+                        if (desc + descsz > length)
+                            break;
+                        if (type == 3 && namesz == 4 && descsz > 0 && data[p + 12] == 'G' && data[p + 13] == 'N' && data[p + 14] == 'U')
+                            return BitConverter.ToString(data, (int)desc, (int)descsz).Replace("-", string.Empty).ToLowerInvariant();
+                        at = desc + ((descsz + 3) & ~3L);
+                    }
+                }
+                return null;
             }
 
             private void Firebase(string firebase, string work, string label, List<string> done, List<string> failed, params string[] arguments)

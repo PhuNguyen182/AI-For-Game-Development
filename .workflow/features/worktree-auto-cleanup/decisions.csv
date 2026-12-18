@@ -1,0 +1,13 @@
+id,date,kind,decision,cost
+D-001,2026-12-17,decision,"Build in a separate worktree stacked on feature/multi-vendor-workers, without waiting for that feature to merge; use this worktree as the live trial of the cleanup",Merge order is forced; QA fixes on the base branch must be merged in
+D-002,2026-12-17,decision,CP1: n/a (direction given: the five-point proposal approved by the main GD),
+D-003,2026-12-17,decision,"CP2 approved by the main GD, including the standing radius-3 exception: lane-worktree.ps1 -Clean may run worktree remove --force without asking, only after its proof passes",A wrong proof deletes worktree files that cannot be anchored
+D-004,2026-12-17,decision,"The /fix worktree is cleaned only after the fix is committed (-Clean -Into HEAD); -IntoWorkingTree is cut, it has no caller left",A /fix worktree stays until the main GD orders the commit
+D-005,2026-12-17,decision,"Merge target changed by the main GD: when the feature is done, merge it into develop in the main checkout",
+D-006,2026-12-17,decision,Gate: review yes,
+D-007,2026-12-17,decision,Gate: QA yes,
+D-008,2026-12-17,decision,Security F1: -Clean -Worktree is limited to paths under .claude/worktrees/ and deletes only the slug lane branches,A worktree elsewhere is cleaned by hand
+D-009,2026-12-17,stop-rule,rework root-caused · extra dispatch: used,
+D-010,2026-12-18,accepted-gap,"CP4: BUG-0014 goes to Backlog, not fixed before merge",an empty folder can stay behind an ignored junction
+D-011,2026-12-18,accepted-gap,CP4: accept AC20 as a post-merge item and the untested branches; merge into develop,"live cleanup, Linux/macOS and some failure messages unverified at merge time"
+D-012,2026-12-18,decision,"AC20 passed: -Clean removed the worktree, lane branch and both anchor tags; rerun 0 removed, 0 kept",the allow rule was not exercised: the script ran from a scratchpad copy

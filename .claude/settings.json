@@ -101,7 +101,9 @@
       "Bash(git push *)",
       "PowerShell(git add *)",
       "PowerShell(git commit *)",
-      "PowerShell(git push *)"
+      "PowerShell(git push *)",
+      "Bash(pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean *)",
+      "PowerShell(pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean *)"
     ],
     "ask": [
       "Bash(git checkout *)",
@@ -204,6 +206,13 @@
             "type": "command",
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/session-start.ps1\"; exit $LASTEXITCODE",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/graph-update.ps1\"; exit $LASTEXITCODE",
+            "async": true,
             "timeout": 15
           }
         ]
@@ -354,6 +363,22 @@
           {
             "type": "command",
             "if": "PowerShell(*git.exe*)",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.ps1\"; exit $LASTEXITCODE",
+            "timeout": 15,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "if": "Bash(*lane-worktree.ps1*)",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.ps1\"; exit $LASTEXITCODE",
+            "timeout": 15,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "if": "PowerShell(*lane-worktree.ps1*)",
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/git-guard.ps1\"; exit $LASTEXITCODE",
             "timeout": 15,
@@ -616,6 +641,13 @@
             "shell": "powershell",
             "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/memory-capture.ps1\"; exit $LASTEXITCODE",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "& \"$env:CLAUDE_PROJECT_DIR/.claude/hooks/graph-update.ps1\"; exit $LASTEXITCODE",
+            "async": true,
+            "timeout": 15
           }
         ]
       }

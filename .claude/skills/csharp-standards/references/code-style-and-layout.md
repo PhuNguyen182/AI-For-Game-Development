@@ -17,7 +17,7 @@ Synthesized from project decisions; adds to rule `csharp.md`.
 - **Named temporaries** for a chain of dependent calls, so the failing step is visible:
 
     ```csharp
-    Inventory inventory = this.player.GetInventory();
+    Inventory inventory = player.GetInventory();
     Item weapon = inventory.GetEquippedItem(EquipSlot.Weapon);
     int damage = weapon.GetStats().Damage;
     ```

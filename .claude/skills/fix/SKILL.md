@@ -48,6 +48,10 @@ argument-hint: "<bug id, or the symptom in the main GD's words>"
 - **Owner:** owner fixes it, `Fixes: BUG-####` in its return.
 - **Compile check:** as in `/feature` step 4; commands in `feature` → build-checks.md.
 - **Failing check:** a failing compile or regression test → same owner, next attempt (not a fix round).
+- **External worker:** an Editor-free fix by a role enabled in `vendors.json` may go to `external-worker` (`routing.md` → Dispatch, `Step: fix`).
+  - **Worktree:** `lane-worktree.ps1 -New -Slug bug-<nnnn> -Task fix -Base HEAD`; after `Done`, `-Apply` (uncommitted, as any fix), then the compile check and regression test here.
+  - **Clean:** not after the test: the worktree is the second copy of an uncommitted fix. Right after the commit holding the fix lands, `lane-worktree.ps1 -Clean -Slug bug-<nnnn> -Into HEAD`; report each kept item.
+  - **Test owner:** the step 4 test stays with `qa-automation-engineer`.
 - **No fix delivered:** a `Failed` or `Blocked` attempt with no fix → `Request`; the next dispatch → `Processing`.
 - **Review offer:** risk flag on the touched code, or a Core assembly touched → offer `/review` on the diff (`routing.md` → Gates).
 - **Rounds without a feature:** without a feature, a workflow review round the hook cannot see → `round <id> review +1 --note <why>` (cap 3).

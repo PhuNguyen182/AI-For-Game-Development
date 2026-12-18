@@ -3,6 +3,7 @@
 End-to-end tests for the framework hooks: feeds each hook the JSON Claude Code sends and checks the exit code.
 Runs under the same PowerShell that runs it (pwsh 7 on Windows/macOS/Linux, or Windows PowerShell 5.1). Exit 1 on any failure.
 #>
+param([string]$Part)
 # Continue, not Stop: Windows PowerShell 5.1 turns a native command's stderr into a terminating error under Stop.
 $ErrorActionPreference = 'Continue'
 $hooks = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -67,6 +68,8 @@ Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue
 try {
     New-Item -ItemType Directory -Force $tmp | Out-Null
     Write-Output "Shell: $shell ($($PSVersionTable.PSVersion))"
+    # -Part <name>: only that part file below runs; the main body is skipped.
+    if (-not $Part) {
 
     # An aborted run must not leave the console on the code page the bugs root fixture pins: the restore sits in the finally.
     $selfAst = [Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$null)
@@ -529,12 +532,48 @@ try {
 
     # git-guard: the auto-allowed `git tag backup/*` creates anchors only
     foreach ($bad in @('git tag backup/x -d v1.0', 'git tag -f backup/x', 'git tag backup/x -f HEAD', 'git tag -d backup/x v1.0',
-            'git tag --sort=refname -f backup/x HEAD', 'git tag --format=x -f backup/x', 'git tag -i -f backup/x')) {
+            'git tag --sort=refname -f backup/x HEAD', 'git tag --format=x -f backup/x', 'git tag -i -f backup/x',
+            'git tag -f backup/my-feature/merge-20261030T000000Z', 'git tag -a backup/my-feature/merge-20261030T000000Z -m x', 'git tag -d backup/my-feature/x v1.0')) {
         Check "git-guard blocks: $bad" (Guarded $bad) 2
     }
     foreach ($ok in @('git tag backup/merge-20261030T000000Z', 'git tag backup/x abc1234', 'git tag -d backup/x', 'git tag -a v1.2.0 -m release',
-            "git tag -l 'backup/*'", 'git tag --list backup/* --sort=-creatordate')) {
+            "git tag -l 'backup/*'", 'git tag --list backup/* --sort=-creatordate',
+            'git tag backup/my-feature/merge-20261030T000000Z', 'git tag backup/bug-0042/reset-20261030T000000Z abc1234', 'git tag -d backup/my-feature/x')) {
         Check "git-guard allows: $ok" (Guarded $ok) 0
+    }
+
+    # git-guard: `lane-worktree.ps1 -Clean` only from the project root; settings.json sends the command here
+    $cleanRoot = Join-Path $tmp 'CleanRoot'
+    $cleanWt = Join-Path $cleanRoot '.claude/worktrees/s-t-a1'
+    New-Item -ItemType Directory -Force $cleanWt | Out-Null
+    $cleanCmd = 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Clean -Slug s -Into main'
+    $projectDirBefore = $env:CLAUDE_PROJECT_DIR
+    $env:CLAUDE_PROJECT_DIR = $cleanRoot
+    try {
+        foreach ($tool in 'Bash', 'PowerShell') {
+            function GuardedAt([string]$Dir, [string]$Command) { (Invoke-Hook 'git-guard.ps1' @{ tool_name = $tool; cwd = $Dir; tool_input = @{ command = $Command } }).Code }
+            Check "git-guard, ${tool}: -Clean from a worktree cwd is blocked" (GuardedAt $cleanWt $cleanCmd) 2
+            Check "git-guard, ${tool}: -Clean from a subdirectory of the root is blocked" (GuardedAt (Join-Path $cleanRoot '.claude') $cleanCmd) 2
+            Check "git-guard, ${tool}: -Clean behind a cd into a worktree is blocked" (GuardedAt $cleanRoot "cd .claude/worktrees/s-t-a1 && $cleanCmd") 2
+            Check "git-guard, ${tool}: -Clean after other options from a worktree cwd is blocked" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -Slug s -Into main -Clean') 2
+            Check "git-guard, ${tool}: -Clean from the project root is allowed" (GuardedAt $cleanRoot $cleanCmd) 0
+            Check "git-guard, ${tool}: -Clean from the project root, trailing slash, is allowed" (GuardedAt "$cleanRoot/" $cleanCmd) 0
+            Check "git-guard, ${tool}: -Clean -Worktree from the project root is allowed" (GuardedAt $cleanRoot "$cleanCmd -Worktree `".claude/worktrees/a;.claude/worktrees/b`"") 0
+            Check "git-guard, ${tool}: -Clean -FeatureBranch -DryRun from the project root is allowed" (GuardedAt $cleanRoot "$cleanCmd -FeatureBranch -DryRun") 0
+            foreach ($wd in '-wd', '-WorkingDirectory', '-wo') {
+                Check "git-guard, ${tool}: -Clean under pwsh $wd is blocked" (GuardedAt $cleanRoot "pwsh -NoProfile $wd .claude/worktrees/s-t-a1 -File .claude/tools/lane-worktree.ps1 -Clean -Slug s -Into main") 2
+            }
+            Check "git-guard, ${tool}: -Clean behind a cd after leading whitespace is blocked" (GuardedAt $cleanRoot "  cd .claude/worktrees/s-t-a1 && $cleanCmd") 2
+            Check "git-guard, ${tool}: -New from a worktree cwd is not this rule's" (GuardedAt $cleanWt 'pwsh -NoProfile -File .claude/tools/lane-worktree.ps1 -New -Slug s -Task t -Attempt 1 -Base HEAD') 0
+        }
+        Remove-Item Env:CLAUDE_PROJECT_DIR
+        Check 'git-guard: -Clean with no CLAUDE_PROJECT_DIR is blocked' (Invoke-Hook 'git-guard.ps1' @{ tool_name = 'Bash'; cwd = $cleanRoot; tool_input = @{ command = $cleanCmd } }).Code 2
+    } finally {
+        if ($null -ne $projectDirBefore) { $env:CLAUDE_PROJECT_DIR = $projectDirBefore } else { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue }
+    }
+    $guardRules = @((Get-Content (Join-Path $hooks '../settings.json') -Raw | ConvertFrom-Json).hooks.PreToolUse | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -match 'git-guard\.ps1' } | ForEach-Object { [string]$_.if })
+    foreach ($tool in 'Bash', 'PowerShell') {
+        Check "settings.json sends a $tool lane-worktree.ps1 call to git-guard" ($guardRules -ccontains "$tool(*lane-worktree.ps1*)") $true
     }
 
     # pre-commit: forms that stage as they commit
@@ -716,7 +755,16 @@ try {
     Invoke-Hook 'session-start.ps1' @{} | Out-Null
     Check 'session-start keeps an existing journal as it is' ([IO.File]::ReadAllText((Join-Path $proj '.workflow/debt.jsonl'))) "kept`n"
     [IO.File]::WriteAllBytes((Join-Path $proj '.workflow/debt.jsonl'), [byte[]]@())
-    Check 'session-start prints the Records line, ASCII' ($r.Out -match '(?m)^Records: backlog 0 open, framework backlog 0 open, debt 0 open, features 0 open\s*$') $true
+    # FW-0050: under load records.py stats can pass the hook's 3 s bound, and the hook then prints its designed timeout line.
+    # Only that exact line earns a retry (state unchanged: 0 open everywhere); any other output is judged as is.
+    $rRec = $r
+    $recTries = 1
+    while ($rRec.Out -match '(?m)^Records: unavailable - timed out after \d+ s\s*$' -and $recTries -lt 3) {
+        $rRec = Invoke-Hook 'session-start.ps1' @{}
+        $recTries++
+    }
+    if ($recTries -gt 1) { Observe 'session-start Records line: tries until stats answered inside its bound (FW-0050)' $recTries }
+    Check 'session-start prints the Records line, ASCII' ($rRec.Out -match '(?m)^Records: backlog 0 open, framework backlog 0 open, debt 0 open, features 0 open\s*$') $true
     Check 'session-start: ... and names the migrate command for the un-migrated feature file' ($r.Out -match "(?m)^Records: not migrated - 2 feature file\(s\) with a '- Status:' line\. Preview: \S+.* -I \.claude/skills/records/scripts/records\.py --root `"[^`"]+`" migrate --from-md --dry-run") $true
 
     # memory: capture (Stop hook) and the session-start status line, against a copy of mem.py
@@ -3422,6 +3470,33 @@ Bug: bug-1" 'Verdict: Request changes' 'c5' | Out-Null
     }
     $out = & $shell -NoProfile -NonInteractive -File $ilVerifier 2>&1
     Check 'verify: a whole-layer run passes over a violating .md in in-layer scripts/ and assets/ and a folder with no SKILL.md' ($LASTEXITCODE -eq 0 -and ($out -join "`n") -cnotmatch 'FAIL') $true
+    }
+
+    # Parts: each <name>.tests.ps1 beside this file is dot-sourced here, so it shares Check, Invoke-HookUtf8, $tmp and $fakeKey.
+    $parts = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.tests.ps1' -File | Sort-Object Name)
+    if ($Part) {
+        $parts = @($parts | Where-Object { $_.Name -eq "$Part.tests.ps1" })
+        if (-not $parts.Count) { Write-Output "FAIL  part '$Part': no $Part.tests.ps1 beside run.ps1"; $failures++ }
+    }
+    foreach ($partFile in $parts) {
+        Write-Output "Part: $($partFile.Name)"
+        . $partFile.FullName
+    }
+
+    # The vendor suite needs pwsh 7: a full run starts it as a child and counts its exit code; without pwsh it is an OBS skip, never a pass.
+    if (-not $Part) {
+        $vendorSuite = Join-Path $hooks '../tools/tests/vendor.tests.ps1'
+        if (Test-Path -LiteralPath $vendorSuite) {
+            $pwsh7 = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($pwsh7) {
+                $vsOut = & $pwsh7.Source -NoProfile -NonInteractive -File $vendorSuite 2>&1
+                $vsCode = $LASTEXITCODE
+                foreach ($line in @($vsOut)) { Write-Output "VS    $line" }
+                Check 'vendor suite (pwsh 7 child) passes' $vsCode 0
+            }
+            else { Observe 'vendor suite' 'skipped: no pwsh 7 on PATH' }
+        }
+    }
 }
 catch {
     # A method's exception ends this try: without this line the checks after it were skipped and the suite still read as passed.

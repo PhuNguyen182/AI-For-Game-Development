@@ -9,10 +9,10 @@ public sealed class AbilityRunner : MonoBehaviour
 
     private float _remainingCooldown;
 
-    public bool IsReady => this._remainingCooldown <= 0f;
+    public bool IsReady => _remainingCooldown <= 0f;
 
     private void ResetCooldown()
     {
-        this._remainingCooldown = this.cooldown;
+        _remainingCooldown = cooldown;
     }
 }

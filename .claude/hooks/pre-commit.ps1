@@ -1,10 +1,19 @@
 # PreToolUse Bash|PowerShell on `git commit` (and the commit `merge/rebase/cherry-pick/revert --continue` makes):
 # block staged secrets, secret-bearing files (keystore, .env, service-account JSON), raw evidence dumps and broken
 # Unity .meta pairing.
+# -Native: the same scans as git's own pre-commit hook (.githooks/pre-commit), for a commit made outside Claude Code.
+param([switch]$Native)
 . "$PSScriptRoot/common.ps1"
 # Fail closed: an unexpected error must block the commit, not let it through unscanned.
 trap { Block "Blocked: pre-commit scan failed ($_) - the commit was not scanned." }
 
+if ($Native) {
+    # git runs the hook at the top of the working tree, with the index it is about to commit (GIT_INDEX_FILE for
+    # commit -a, -o or a pathspec), so there is no command to parse and nothing staged unseen.
+    $root = Get-GitTopLevel (Get-Location).Path
+    if (-not $root) { Block 'Blocked: pre-commit (native) could not name the repository root - the commit was not scanned.' }
+}
+else {
 $in = Read-HookInput
 if (-not $in) { Block 'Blocked: pre-commit received no readable hook input - the commit was not scanned.' }
 $cmd = [string]$in.tool_input.command
@@ -59,6 +68,7 @@ if ($form.VerbName -eq 'commit') {
 
 $root = Resolve-GitRoot @($form.Dir) 'commit'
 if (-not $root) { exit 0 }  # an existing folder outside any repository: the commit itself cannot run
+}
 $problems = @()
 
 # 1. Secrets in added lines, per file.
@@ -78,7 +88,9 @@ $problems += @(Find-ForbiddenFiles $root $changes)
 
 # 3. Unity .meta pairing, only in a Unity project. A /feature lane A worktree has no Editor, so its new assets have no
 # .meta until the merge (the main session commits them after the post-merge import): that one check is skipped there.
-$lane = Test-LaneWorktree $root ([string](First $env:CLAUDE_PROJECT_DIR (Split-Path (Split-Path $PSScriptRoot))))
+# Natively there is no session root: the main checkout is the one the worktree's .git file leads to.
+$lane = if ($Native) { Test-LaneWorktree $root (Get-BugsRoot $root) }
+else { Test-LaneWorktree $root ([string](First $env:CLAUDE_PROJECT_DIR (Split-Path (Split-Path $PSScriptRoot)))) }
 if (Test-Path -LiteralPath (Join-Path $root 'Assets')) {
     foreach ($p in $staged.Keys) {
         if ($p -notmatch '^Assets/') { continue }

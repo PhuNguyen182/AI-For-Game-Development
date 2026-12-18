@@ -16,30 +16,30 @@ namespace _Project.Scripts.Networking.Server
 
         public ConnectionRateLimiter(int tickRate, int ratePerSecond, int burst)
         {
-            this._tickRate = tickRate;
-            this._ratePerSecond = ratePerSecond;
-            this._capacity = burst * tickRate;
+            _tickRate = tickRate;
+            _ratePerSecond = ratePerSecond;
+            _capacity = burst * tickRate;
         }
 
         public void Add(TKey connection, int serverTick)
         {
-            this._buckets[connection] = new Bucket(this._capacity, serverTick);
+            _buckets[connection] = new Bucket(_capacity, serverTick);
         }
 
         public void Remove(TKey connection)
         {
-            this._buckets.Remove(connection);
+            _buckets.Remove(connection);
         }
 
         public bool TryConsume(TKey connection, int serverTick)
         {
-            if (!this._buckets.TryGetValue(connection, out Bucket bucket))
+            if (!_buckets.TryGetValue(connection, out Bucket bucket))
                 return false;
 
-            long refilled = bucket.Units + ((long)(serverTick - bucket.LastTick) * this._ratePerSecond);
-            int units = (int)Math.Min(this._capacity, refilled);
-            bool isAllowed = units >= this._tickRate;
-            this._buckets[connection] = new Bucket(isAllowed ? units - this._tickRate : units, serverTick);
+            long refilled = bucket.Units + ((long)(serverTick - bucket.LastTick) * _ratePerSecond);
+            int units = (int)Math.Min(_capacity, refilled);
+            bool isAllowed = units >= _tickRate;
+            _buckets[connection] = new Bucket(isAllowed ? units - _tickRate : units, serverTick);
             return isAllowed;
         }
 
@@ -50,8 +50,8 @@ namespace _Project.Scripts.Networking.Server
 
             public Bucket(int units, int lastTick)
             {
-                this.Units = units;
-                this.LastTick = lastTick;
+                Units = units;
+                LastTick = lastTick;
             }
         }
     }

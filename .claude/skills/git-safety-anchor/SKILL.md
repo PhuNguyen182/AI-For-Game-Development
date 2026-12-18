@@ -30,14 +30,16 @@ user-invocable: false
    - **Not listed:** classify by these definitions and name the row chosen. A command spanning two rows takes the higher.
 2. **Radius 3 needs explicit authorization for that exact operation in the current conversation:** never inferred from an earlier approval or a general "tidy the branch".
    - **Why:** an anchor cannot restore a ref another clone already fetched.
+   - **Standing exception:** the `worktree remove --force` that `lane-worktree.ps1 -Clean` runs after its own proof. That script only; a hand-typed one stays radius 3.
    - **Dispatched:** only the main GD's words for that operation quoted verbatim in the brief count.
    - **Hook-blocked forms:** `reset --hard`, `clean -f`, force/delete/mirror/prune/`--tags` push are never run, authorised or not; the exact command goes under `Needs main GD` and the main GD runs it.
 3. **Tag every ref the operation can move, not just `HEAD`:** one lightweight `backup/<op>-<utc>` tag per affected ref (`git for-each-ref` to find them); a `filter-repo` moves all refs.
    - **`<utc>`:** `YYYYMMDDTHHMMSSZ` (a ref name cannot hold `:`).
+   - **Slug:** a brief with `Feature:` or `Bug:` → `backup/<slug>/<op>-<utc>` (a bug: `bug-<nnnn>`), so `-Clean` finds it.
    - **No tag needed:** a `commit`, `stash`, `tag -d` or `branch -D`; the `git rev-parse` sha from step 5 is its anchor.
    - **Remote ref:** anchored at its live value from `git ls-remote <remote> <ref>` (it prompts: transport commands are never auto-allowed), never a remote-tracking ref that may be stale.
    - **Fetch/pull:** read `git config --get fetch.pruneTags` and `remote.<r>.pruneTags` first; true deletes every local tag the remote lacks, `backup/*` anchors included, so add `--no-prune-tags`.
-   - **Cleanup:** delete a `backup/*` tag once the requester confirms the result (`git tag -d`); list every one still standing in the return.
+   - **Cleanup:** `backup/<slug>/*` → `lane-worktree.ps1 -Clean` deletes the proven ones; any other → `git tag -d` once the requester confirms the result. List every one still standing in the return.
 4. **Anchor uncommitted work with `git stash create`, never `git stash push`:** `create` returns a sha and leaves index and working tree untouched; `push` mutates the state being protected.
    - **Timing:** run it last before the operation, since it snapshots only that instant.
 5. **Record the pre-state as shas:** `git rev-parse` for each affected ref and `git status --porcelain` (the only status form with a stability guarantee; never parse long or `--short` output).

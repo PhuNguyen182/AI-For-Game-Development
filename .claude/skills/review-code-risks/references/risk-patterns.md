@@ -18,7 +18,7 @@ Clauses: same file.
 
 ## Crash/ANR
 Clauses: `csharp-standards` → `references/coding-principles.md` Null safety / Exception handling.
-- Unguarded Inspector field or `GetComponent`/`Instantiate` result; `UnityEngine.Object` dereferenced across frames without `if (this.x)` (fake-null).
+- Unguarded Inspector field or `GetComponent`/`Instantiate` result; `UnityEngine.Object` dereferenced across frames without `if (x)` (fake-null).
 - `catch (Exception)`/empty catch, especially around signature/token verification or a payment callback.
 - Sync disk/network I/O or large sync load on the main thread — cite the row in `.claude/skills/crash-anr-fault-domain-triage/references/anr-classes-and-mitigation.md`, read directly, never invoke that skill.
 - Lock/blocking wait across a long main-thread op.

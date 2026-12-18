@@ -2,7 +2,7 @@
 
 Docs: https://git-scm.com/docs/git-<subcommand> (stash, reset, update-ref, rebase, push, filter-branch); filter-repo: https://github.com/newren/git-filter-repo.
 
-`<utc>` = anchor timestamp as `YYYYMMDDTHHMMSSZ` (no `:`, which a ref name cannot hold); `<sha>` = value `git rev-parse` returned before the operation.
+`<utc>` = anchor timestamp as `YYYYMMDDTHHMMSSZ` (no `:`, which a ref name cannot hold); `<sha>` = value `git rev-parse` returned before the operation. A brief with `Feature:` or `Bug:` puts the slug first in every anchor name below: `backup/<slug>/<op>-<utc>` (scope of `lane-worktree.ps1 -Clean`).
 
 Undos never use a form the hooks block. `reset --keep <ref>` moves branch, index and working tree like `--hard` but refuses instead of overwriting an uncommitted change; after an operation that left the tree clean it is the same reset. Refused, or the row says main-GD-run → the undo is the exact command under `Needs main GD`, for the main GD to run.
 

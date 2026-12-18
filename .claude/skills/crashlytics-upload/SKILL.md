@@ -35,7 +35,9 @@ allowed-tools: PowerShell, Bash, Read, AskUserQuestion
 - **Build:** the single `.aab`, else the single `.apk`. An APK and an AAB of one version have different build ids: each needs its own run.
 - **Mapping of an `.aab`:** always the one embedded in the bundle, with the build id read from that bundle.
 - **Mapping of an `.apk`:** a `*mapping*.txt` whose `pg_map_id` equals the id R8 wrote into the dex files.
-- **Android symbols:** the single `*symbols.zip`, or a given `.zip`, `.so` or folder of unstripped `.so`.
+- **Android symbols:** the `*symbols.zip` whose `libil2cpp.so` has the GNU build id of the build, on every ABI of the build; several matches → the newest. A zip of another build is refused. No readable id → the single such zip, printed as `UNVERIFIED`; a build without `libil2cpp.so` → the single zip. A given `.so` or folder of unstripped `.so` is not checked.
+- **Given symbols zip:** selects the build it belongs to, the `.aab` first.
+- **Mapping id:** uploaded without dashes; the endpoint answers 400 to a dashed UUID.
 - **iOS:** `*.dSYM` or one `*.dSYM.zip`, through Firebase's `upload-symbols`, on macOS only.
 - **App id:** `google-services.json` matched to the package, or `GoogleService-Info.plist`: the folder first, then `Assets/` of the enclosing Unity project.
 
@@ -53,5 +55,5 @@ allowed-tools: PowerShell, Bash, Read, AskUserQuestion
 - **File:** [CrashlyticsSymbolUploader.cs](assets/CrashlyticsSymbolUploader.cs), self-contained and Editor-only. The main GD copies it by hand; this skill installs nothing.
 - **Copy to:** any Editor folder of the game, e.g. `Assets/_Project/Editor/CrashlyticsSymbolUploader.cs`.
 - **Prerequisites:** Unity 6, Android Build Support with its OpenJDK, the `firebase` CLI on PATH, `google-services.json` under `Assets/`, symbols zip generation enabled.
-- **Automatic:** after a successful `.aab` build, in the background. A failed upload logs an error and does not fail the build. Batchmode builds upload nothing.
+- **Automatic:** after a successful, non-development `.aab` build, in the background. It waits up to 20 minutes for the symbols zip of that build, matched by the same build id. A failed upload logs an error and does not fail the build. Development and batchmode builds upload nothing.
 - **Menu:** `Tools > Crashlytics` has the on/off toggle and `Upload Existing AAB...`.

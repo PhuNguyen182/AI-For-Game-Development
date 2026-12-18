@@ -82,17 +82,20 @@ user-invocable: false
 - **Columns:** fixed per table (schema.md); every value one line, 1000 chars, through the same content rules as the stores.
 - **Formula prefix:** a value is refused when it starts with `=`, `+`, `-`, `@`, TAB or CR (as given or trimmed), since a spreadsheet would run it; reword so a word comes first.
 - **Feature root:** `debt` and `notes` need the registry's `feature_root`; with none, the refusal prints the `feature update` command.
+- **Vendor:** `log.vendor` names the worker's vendor (`claude`, `codex:gpt-6.2-sol/medium`); `decisions` kind `vendor-downgrade` records a main-GD-approved downgrade.
+- **Legacy log:** a `log.csv` without `vendor` is upgraded by `csv doctor --fix` or the next `csv add` or `update`.
 - **Journal-backed rows:** a `decisions` row of kind `extra-round` or `stop-rule` comes only from `feature extra-round` or `feature stop-rule`.
 - **Counters:** the `features.jsonl` journal is the only source of `feature counters`; `decisions.csv` `extra-round` and `stop-rule` rows are a readable copy, never counted.
 
 | Need | Command |
 |---|---|
-| New row, prints its id | `csv add <table> --feature <slug>`, stdin: the row's columns, no `id` |
+| New row, prints its id | `csv add <table> --feature <slug>`, stdin: the row's columns, no `id`; `log` `vendor` defaults to `claude`, else `<vendor>[:<model>/<effort>]` |
 | Change a row | `csv update <table> <id> --feature <slug>`, stdin: the changed columns |
 | Rows | `csv list <table> --feature <slug> [--json]` |
 | Markdown table for a CP report | `csv render <table> --feature <slug>` |
+| Dispatch share per vendor (main session and `Notes` rows left out) | `csv render log --by vendor --feature <slug>\|--all [--json]` |
 | Report a broken file: header, columns, duplicate ids, BOM, CRLF, values (a formula-prefix cell included) | `csv doctor [<table>] --feature <slug>` |
-| Repair it: later duplicates renumbered, BOM and CRLF dropped | `csv doctor [<table>] --feature <slug> --fix` |
+| Repair it: later duplicates renumbered, BOM and CRLF dropped, a legacy `log.csv` header given `vendor` `claude` | `csv doctor [<table>] --feature <slug> --fix` |
 | Closure: unmirrored limitations into the feature root's `DEBT.csv` | `csv mirror --feature <slug>` |
 
 ## Bug debt mirror

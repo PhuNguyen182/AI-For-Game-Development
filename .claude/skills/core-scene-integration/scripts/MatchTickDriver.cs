@@ -26,24 +26,24 @@ namespace _Project.Scripts.Match.DataControllers
             MatchSnapshots snapshots,
             TickSettings settings)
         {
-            this._simulation = simulation;
-            this._sampler = sampler;
-            this._contacts = contacts;
-            this._bodies = bodies;
-            this._snapshots = snapshots;
-            this._stepSeconds = settings.StepSeconds;
+            _simulation = simulation;
+            _sampler = sampler;
+            _contacts = contacts;
+            _bodies = bodies;
+            _snapshots = snapshots;
+            _stepSeconds = settings.StepSeconds;
         }
 
         public void FixedTick()
         {
-            PlayerCommand command = this._sampler.Consume();
-            this._snapshots.ShiftCurrentToPrevious();
-            this._simulation.Tick(this._tick, this._stepSeconds, command, this._contacts.Pending);
-            this._contacts.Clear();
+            PlayerCommand command = _sampler.Consume();
+            _snapshots.ShiftCurrentToPrevious();
+            _simulation.Tick(_tick, _stepSeconds, command, _contacts.Pending);
+            _contacts.Clear();
             // Core-owned quantities reach kinematic bodies before the physics step that follows.
-            this._bodies.Apply(this._simulation.State);
-            this._snapshots.CaptureCurrent(this._simulation.State);
-            this._tick++;
+            _bodies.Apply(_simulation.State);
+            _snapshots.CaptureCurrent(_simulation.State);
+            _tick++;
         }
     }
 }

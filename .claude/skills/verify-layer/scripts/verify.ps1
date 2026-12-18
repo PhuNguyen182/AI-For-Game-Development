@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Checks the .claude/ layer: paths resolve, agent and skill frontmatter, skill references, workflows are JS, skill format, reference fences, checklist files, hook contract strings, no retired IDs, agents, skills, paths or namespaces, table widths.
-Warn only: size targets (skill description past 120 chars, list item past 200, body past 8,000, agent, rule and CLAUDE.md lengths), an unknown name in an agent, a unity:* plugin skill not installed. All else fails, including a description past 250 chars. Exit 0 = pass (warnings allowed), 1 = failure.
+With .claude/vendors/vendors.json: V1 vendor-sync -Check, V2 AGENTS.md size, V3 forbidden primitives and export frontmatter, V4 vendor eligibility, V5 envelope status enum, V6 core.hooksPath (soft), V7 roles without an agent file.
+Warn only: size targets (skill description past 120 chars, list item past 200, body past 8,000, agent, rule and CLAUDE.md lengths), an unknown name in an agent, a unity:* plugin skill not installed, V6, and V1 under -File. All else fails, including a description past 250 chars. Exit 0 = pass (warnings allowed), 1 = failure.
 .PARAMETER File
 Check only this file (used by the PostToolUse hook), plus the owning skill's script-named check for a file under references/. Omit for the whole layer.
 #>
@@ -72,7 +73,9 @@ $HookContracts = @{
     '.claude/skills/review/SKILL.md'                        = @('`Round: <n>`', '`Mode: audit`', '`Mode: workflow`', '`Tree: <sha>`', '`Previous tree: <sha>`', '`Target: <path or base>`', '`Bug: BUG-####`',
         '`Feature: .workflow/features/<slug>.md`', '`Verdict:`', '`Request changes`', '`Blocked`', '`records.py ledger get --json`', '`feature:<slug>`', '`bug:<id>`', '`target:<path>`', '`records.py feature counters <slug> --json`', '`records.py feature round <slug> review +1 --note <why>`', '`bugs.py counters <id>`', '`bugs.py round <id> review +1 --note <why>`', 'round-<n>-', '`target:<first 200 chars>#<16 hex>`')
     '.claude/skills/qa/SKILL.md'                            = @('`Mode: test-code`', '`Verify: BUG-####`', '`Feature: .workflow/features/<slug>.md`', '`Not signed off`')
-    '.claude/skills/fix/SKILL.md'                           = @('`Bug: BUG-####`', '`Verify: BUG-####`', '`Feature: .workflow/features/<slug>.md`', '`round <id> review +1 --note <why>`', '`round <id> fix +1 --note <why>`', '**Still broken while `Resolved`:**', '**Checks passed:**', '`extra-round <id> fix|review +n --note <the order>`', '`stop-rule <id> fix|review --extra-dispatch unused`', '`Repro:`', '`reproduces`')
+    '.claude/skills/fix/SKILL.md'                           = @('`Bug: BUG-####`', '`Verify: BUG-####`', '`Feature: .workflow/features/<slug>.md`', '`round <id> review +1 --note <why>`', '`round <id> fix +1 --note <why>`', '**Still broken while `Resolved`:**', '**Checks passed:**', '`extra-round <id> fix|review +n --note <the order>`', '`stop-rule <id> fix|review --extra-dispatch unused`', '`Repro:`', '`reproduces`', '**External worker:**')
+    # The proxy's commands round-cap.ps1 and editor-lock.ps1 see in its Bash calls (checked once the file exists).
+    '.claude/agents/external-worker.md'                     = @('dispatch-external.ps1 -BriefFile', '-Attach')
     '.claude/skills/feature/SKILL.md'                       = @('`Feature: .workflow/features/<slug>.md`')
     '.claude/skills/release/SKILL.md'                       = @('`Target: ', '`Verify: BUG-####`')
     # The State line: records.py migrate skips a file holding it, and session-start counts a '- Status:' file as un-migrated.
@@ -367,6 +370,223 @@ function Test-File([string]$path) {
     elseif ($rel -eq 'CLAUDE.md' -and $lines.Count -gt $Budget.ClaudeMd) { Warn "${rel}: $($lines.Count) lines > $($Budget.ClaudeMd) recommended" }
 }
 
+# ---- Vendor layer (vendors.json, multi-vendor workers): V1-V7 -------------------------------------------------------
+# Skipped when the layer has no .claude/vendors/vendors.json. A whole-layer run runs all; -File on a vendor input or a
+# generated output runs them with V1 as a warning, and V6 never.
+$VendorsRel = '.claude/vendors/vendors.json'
+$SchemaRel = '.claude/vendors/envelope.schema.json'
+$AgentsMdMax = 24000
+$ExportDescMax = 1024
+$GateAgents = 'code-reviewer', 'security-reviewer', 'qa-lead'
+# Roles whose steps need the Editor or a device (spec AC6). csharp, netcode, backend, sdk and ci-cd also hold the Editor
+# for a compile check, which the main session runs after lane-worktree.ps1 -Apply, so they may go to another vendor.
+$EditorOnlyRoles = 'playtest-tester', 'performance-qa-engineer', 'build-release-engineer', 'technical-artist', 'gameplay-engineer',
+    'ui-engineer', 'unity-performance-engineer', 'qa-automation-engineer', 'rd-engineer'
+$AdviserRoles = 'product-owner', 'game-designer', 'monetization-designer'
+$LeadOnlyRoles = 'cto', 'technical-architect'
+# Claude Code primitives another vendor cannot honour. ${CLAUDE_SKILL_DIR} is allowed in an exported skill's source only:
+# vendor-sync rewrites it.
+$Primitives = 'AskUserQuestion', 'SubagentStop', 'SubagentHandback', 'Workflow(', 'mcp__', 'CLAUDE_PROJECT_DIR', '${CLAUDE_SKILL_DIR}'
+$VendorPathHint = '^(?:CLAUDE\.md|AGENTS\.md|\.agents/|\.codex/|\.githooks/|\.claude/(?:vendors/|rules/(?:shared|csharp)\.md$|tools/vendor-sync\.ps1$|skills/|agents/))'
+
+function Get-Props($o) { if ($null -eq $o) { return @() }; return @($o.PSObject.Properties) }
+
+function Read-Vendors {
+    $p = Join-Path $root $VendorsRel
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+    try { return (Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json) }
+    catch { Fail "${VendorsRel}: not valid JSON ($($_.Exception.Message))"; return $null }
+}
+
+function Get-TextOrNull([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { return $null }
+    return [Text.Encoding]::UTF8.GetString($bytes)
+}
+
+function Find-Primitives([string]$text, [string[]]$except) {
+    foreach ($p in $Primitives) { if ($except -notcontains $p -and $text.Contains($p)) { $p } }
+}
+
+# Skills named under a role body file's '## Skills' heading.
+function Get-BodySkills([string]$text) {
+    $m = [regex]::Match(($text -replace "`r`n", "`n"), '(?ms)^## Skills[ \t]*\n(.*?)(?=^## |\z)')
+    if (-not $m.Success) { return @() }
+    return @([regex]::Matches($m.Groups[1].Value, '`([a-z0-9]+(?:-[a-z0-9]+)*)`') | ForEach-Object { $_.Groups[1].Value })
+}
+
+function Test-VendorInput([string]$rel, $v) {
+    if ($rel -in 'CLAUDE.md', 'AGENTS.md', '.claude/rules/shared.md', '.claude/rules/csharp.md', '.claude/tools/vendor-sync.ps1') { return $true }
+    if ($rel -match '^(?:\.agents/|\.codex/|\.githooks/|\.claude/vendors/)') { return $true }
+    foreach ($s in @($v.export_skills)) { if ($s -and $rel.StartsWith(".claude/skills/$s/")) { return $true } }
+    foreach ($rp in Get-Props $v.roles) {
+        if ($rp.Value.codex -eq $true -and ($rel -eq ".claude/agents/$($rp.Name).md" -or $rel -eq [string]$rp.Value.body)) { return $true }
+    }
+    return $false
+}
+
+# V1: vendor-sync.ps1 -Check in a pwsh 7 child. $Soft (-File): one warning instead of a FAIL per stale file.
+function Test-VendorSync([bool]$Soft) {
+    $tool = Join-Path $claude 'tools/vendor-sync.ps1'
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { Fail ".claude/tools/vendor-sync.ps1: missing, but $VendorsRel exists (V1)"; return }
+    $exe = $null
+    if ($PSVersionTable.PSVersion.Major -ge 7) { $exe = (Get-Process -Id $PID).Path }
+    else { $c = @(Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue); if ($c.Count) { $exe = $c[0].Source } }
+    if (-not $exe) { Warn "V1 vendor-sync -Check skipped: PowerShell 7 (pwsh) not found"; return }
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = @(& $exe -NoProfile -NonInteractive -File $tool -Root $root -Check 2>&1 | ForEach-Object { [string]$_ }); $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $eap }
+    if ($code -eq 0) { return }
+    $lines = @($out | Where-Object { $_ -match '^(?:STALE|SECRET) ' })
+    if ($Soft) { Warn "generated files stale: run vendor-sync ($(if ($lines.Count) { "$($lines.Count) line(s), first: $($lines[0])" } else { "exit $code" }))"; return }
+    if ($code -eq 1 -and $lines.Count) { foreach ($l in $lines) { Fail "V1 vendor-sync -Check: $l" } }
+    else { Fail "V1 vendor-sync -Check failed (exit $code): $(@($out | Select-Object -First 1))" }
+}
+
+# V3: forbidden primitives in what another vendor reads, and the exported-skill frontmatter rules.
+function Test-Primitives($v) {
+    $md = Join-Path $root 'AGENTS.md'
+    if (Test-Path -LiteralPath $md -PathType Leaf) {
+        $t = [IO.File]::ReadAllText($md) -replace "`r`n", "`n"
+        # The Project section is CLAUDE.md, written for Claude Code: exempt (spec A15).
+        $s = $t.IndexOf("`n## Project`n")
+        if ($s -ge 0) {
+            $e = $t.IndexOf("`n## Shared rules`n", $s + 1)
+            if ($e -lt 0) { $e = $t.Length }
+            $t = $t.Substring(0, $s) + $t.Substring($e)
+        }
+        foreach ($p in @(Find-Primitives $t @())) { Fail "AGENTS.md: forbidden primitive '$p' in a generated section (V3)" }
+    }
+    $out = Join-Path $root '.agents/skills'
+    if (Test-Path -LiteralPath $out -PathType Container) {
+        foreach ($f in Get-ChildItem -LiteralPath $out -Recurse -File -Force) {
+            $t = Get-TextOrNull $f.FullName
+            if ($null -ne $t) { foreach ($p in @(Find-Primitives $t @())) { Fail "$(Rel $f.FullName): forbidden primitive '$p' (V3)" } }
+        }
+        foreach ($d in Get-ChildItem -LiteralPath $out -Directory -Force) {
+            $sm = Join-Path $d.FullName 'SKILL.md'; $rel = Rel $sm
+            if (-not (Test-Path -LiteralPath $sm -PathType Leaf)) { Fail "${rel}: missing (V3)"; continue }
+            $fm = Get-Frontmatter (Get-Content -LiteralPath $sm -Raw -Encoding UTF8)
+            if (-not $fm) { Fail "${rel}: no frontmatter (V3)"; continue }
+            $extra = @($fm.Keys | Where-Object { $_ -notlike '_*' -and $_ -notin 'name', 'description' })
+            if ($extra.Count) { Fail "${rel}: frontmatter key(s) $($extra -join ', ') - an exported skill holds only name and description (V3)" }
+            if ($fm.name -ne $d.Name) { Fail "${rel}: name '$($fm.name)' != folder (V3)" }
+            if (-not $fm.description) { Fail "${rel}: no description (V3)" }
+            elseif ($fm.description.Length -gt $ExportDescMax) { Fail "${rel}: description $($fm.description.Length) > $ExportDescMax chars (V3)" }
+        }
+    }
+    $agentsOut = Join-Path $root '.codex/agents'
+    if (Test-Path -LiteralPath $agentsOut -PathType Container) {
+        foreach ($f in Get-ChildItem -LiteralPath $agentsOut -Filter *.toml -File) {
+            foreach ($p in @(Find-Primitives ([IO.File]::ReadAllText($f.FullName)) @())) { Fail "$(Rel $f.FullName): forbidden primitive '$p' (V3)" }
+        }
+    }
+    # The sources, so a planted primitive fails before it is generated.
+    foreach ($r in '.claude/rules/shared.md', '.claude/rules/csharp.md', '.claude/vendors/worker-rules.md') {
+        $p = Join-Path $root $r
+        if (Test-Path -LiteralPath $p -PathType Leaf) { foreach ($x in @(Find-Primitives ([IO.File]::ReadAllText($p)) @())) { Fail "${r}: forbidden primitive '$x' - it is copied into AGENTS.md (V3)" } }
+    }
+    foreach ($s in @($v.export_skills)) {
+        $dir = Join-Path $claude "skills/$s"
+        if (-not $s -or -not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        foreach ($f in Get-ChildItem -LiteralPath $dir -Recurse -File -Force) {
+            $rel = Rel $f.FullName
+            if ($rel -match "^\.claude/skills/[^/]+/scripts/" -or $rel -match '/(?:__pycache__|\.[^/]+)/') { continue }
+            $t = Get-TextOrNull $f.FullName
+            if ($null -ne $t) { foreach ($x in @(Find-Primitives $t @('${CLAUDE_SKILL_DIR}'))) { Fail "${rel}: forbidden primitive '$x' in an exported skill (V3)" } }
+        }
+    }
+    foreach ($rp in Get-Props $v.roles) {
+        if ($rp.Value.codex -ne $true) { continue }
+        $a = Join-Path $claude "agents/$($rp.Name).md"
+        if (Test-Path -LiteralPath $a -PathType Leaf) {
+            $text = Get-Content -LiteralPath $a -Raw -Encoding UTF8; $fm = Get-Frontmatter $text
+            $body = if ($fm) { $text.Substring($fm._end) } else { $text }; $rel = Rel $a
+        }
+        elseif ($rp.Value.body -and (Test-Path -LiteralPath (Join-Path $root ([string]$rp.Value.body)) -PathType Leaf)) {
+            $body = Get-Content -LiteralPath (Join-Path $root ([string]$rp.Value.body)) -Raw -Encoding UTF8; $rel = [string]$rp.Value.body
+        }
+        else { continue }
+        foreach ($x in @(Find-Primitives $body @())) { Fail "${rel}: forbidden primitive '$x' in a role sent to another vendor (V3)" }
+    }
+}
+
+# V4 eligibility and V7 roles without an agent file.
+function Test-Eligibility($v) {
+    $tiers = @(Get-Props $v.tiers | ForEach-Object Name)
+    $vendorNames = @(Get-Props $v.vendors | ForEach-Object Name)
+    $chains = @(Get-Props $v.chains | ForEach-Object Name)
+    $exports = @($v.export_skills | Where-Object { $_ })
+    foreach ($s in $exports) { if ($skills -notcontains $s) { Fail "${VendorsRel}: export_skills names unknown skill '$s' (V4)" } }
+    foreach ($cp in Get-Props $v.chains) {
+        foreach ($entry in @($cp.Value)) {
+            if ($vendorNames -notcontains [string]$entry.vendor) { Fail "${VendorsRel}: chain '$($cp.Name)' names unknown vendor '$($entry.vendor)' (V4)" }
+        }
+    }
+    foreach ($rp in Get-Props $v.roles) {
+        $role = $rp.Name; $r = $rp.Value
+        $agentPath = Join-Path $claude "agents/$role.md"
+        $tier = [string]$r.tier; $roleSkills = @()
+        if (Test-Path -LiteralPath $agentPath -PathType Leaf) {
+            $fm = Get-Frontmatter (Get-Content -LiteralPath $agentPath -Raw -Encoding UTF8)
+            if (-not $tier -and $fm) { $tier = [string]$fm.model }
+            if ($fm) { $roleSkills = @($fm.skills | Where-Object { $_ }) }
+        }
+        else {
+            if (-not $r.tier -or -not $r.body) { Fail "${VendorsRel}: role '$role' has no agent file, so it needs tier and body - unknown role? (V7)"; continue }
+            $bp = Join-Path $root ([string]$r.body)
+            if (-not (Test-Path -LiteralPath $bp -PathType Leaf)) { Fail "${VendorsRel}: role '$role' body '$($r.body)' does not exist (V7)"; continue }
+            $roleSkills = @(Get-BodySkills (Get-Content -LiteralPath $bp -Raw -Encoding UTF8))
+        }
+        if ($tier -and $tiers -notcontains $tier) { Fail "${VendorsRel}: role '$role' tier '$tier' is not in tiers (V4)" }
+        if ($r.class -and $chains -notcontains [string]$r.class) { Fail "${VendorsRel}: role '$role' class '$($r.class)' has no chain (V4)" }
+        $enabled = @(Get-Props $r | Where-Object { $_.Name -ne 'claude' -and $vendorNames -contains $_.Name -and $_.Value -eq $true } | ForEach-Object Name)
+        if (-not $enabled.Count) { continue }
+        $why = if ($GateAgents -contains $role) { 'a gate agent' } elseif ($EditorOnlyRoles -contains $role) { 'an Editor role' }
+        elseif ($AdviserRoles -contains $role) { 'an adviser' } elseif ($LeadOnlyRoles -contains $role) { 'a lead-only role' } else { '' }
+        if ($why) { Fail "${VendorsRel}: role '$role' is $why and stays on claude, but $($enabled -join ', ') is enabled (V4)" }
+        if (-not $tier) { Fail "${VendorsRel}: role '$role' has no tier (agent model: or tier) (V4)" }
+        foreach ($s in $roleSkills) {
+            if ($skills -notcontains $s) { Fail "${VendorsRel}: role '$role' names unknown skill '$s' (V4)" }
+            elseif ($exports -notcontains $s) { Fail "${VendorsRel}: role '$role' skill '$s' is not in export_skills (V4)" }
+        }
+    }
+}
+
+# V5: the schema's status enum is the agent-protocol Status: line, in order.
+function Test-SchemaEnum {
+    $sp = Join-Path $root $SchemaRel; $ap = Join-Path $claude 'skills/agent-protocol/SKILL.md'
+    if (-not (Test-Path -LiteralPath $sp -PathType Leaf)) { Fail "${SchemaRel}: missing, but $VendorsRel exists (V5)"; return }
+    if (-not (Test-Path -LiteralPath $ap -PathType Leaf)) { return }
+    try { $enum = @((Get-Content -LiteralPath $sp -Raw -Encoding UTF8 | ConvertFrom-Json).properties.status.enum) }
+    catch { Fail "${SchemaRel}: not valid JSON (V5)"; return }
+    $m = [regex]::Match((Get-Content -LiteralPath $ap -Raw -Encoding UTF8), '(?m)^Status: (.+?)\s*$')
+    if (-not $m.Success) { Fail ".claude/skills/agent-protocol/SKILL.md: no 'Status:' envelope line (V5)"; return }
+    $line = @($m.Groups[1].Value -split '\s*\|\s*')
+    if (($enum -join '|') -cne ($line -join '|')) { Fail "${SchemaRel}: status enum '$($enum -join ' | ')' differs from the agent-protocol Status: line '$($line -join ' | ')' (V5)" }
+}
+
+# V6 (soft, whole layer): git runs the generated hooks only with core.hooksPath .githooks.
+function Test-HooksPath {
+    if (-not (Test-Path -LiteralPath (Join-Path $root '.githooks') -PathType Container)) { return }
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $hp = [string](@(git -C $root config --get core.hooksPath 2>$null) -join '') } catch { $hp = '' }
+    finally { $ErrorActionPreference = $eap }
+    if ($hp.Trim() -ne '.githooks') { Warn "core.hooksPath is '$($hp.Trim())', not .githooks: git's own hooks do not run here (framework-sync sets it) (soft, V6)" }
+}
+
+function Test-VendorLayer($v, [bool]$Soft) {
+    Test-VendorSync $Soft
+    $md = Join-Path $root 'AGENTS.md'
+    if (Test-Path -LiteralPath $md -PathType Leaf) {
+        $len = (Get-Item -LiteralPath $md).Length
+        if ($len -gt $AgentsMdMax) { Fail "AGENTS.md: $len B > $AgentsMdMax B (V2)" }
+    }
+    Test-Primitives $v
+    Test-Eligibility $v
+    Test-SchemaEnum
+}
+
 # Not part of the layer. Agent worktrees (/feature lane A, isolation: "worktree") are checkouts of it; the backup
 # framework-sync.ps1 keeps of replaced and retired files holds old copies that name retired skills by design.
 $NotLayer = '^\.claude/(worktrees|\.framework-backup)/'
@@ -377,6 +597,10 @@ if ($File) {
     if ((Rel $p) -match '^\.claude/\.framework-backup/') { Write-Output 'verify-layer: OK (0 warning(s))'; exit 0 }
     Test-File $p
     if ((Rel $p) -match '^\.claude/skills/([^/]+)/references/') { Test-ScriptsNamed (Join-Path $claude "skills/$($Matches[1])") }
+    if ((Rel $p) -match $VendorPathHint) {
+        $vendors = Read-Vendors
+        if ($vendors -and (Test-VendorInput (Rel $p) $vendors)) { Test-VendorLayer $vendors $true }
+    }
 } else {
     # Relative to this layer's root: a parent folder named scripts or assets must not hide every .md.
     # Relative to this layer's root: a layer that itself sits in a worktree is still verified.
@@ -395,6 +619,8 @@ if ($File) {
     }
     if ($always -gt $Budget.AlwaysRules) { Warn ".claude/rules: always-loaded rules $always lines > $($Budget.AlwaysRules) recommended" }
     if (Test-Path (Join-Path $claude 'commands')) { Fail ".claude/commands: convert commands to skills" }
+    $vendors = Read-Vendors
+    if ($vendors) { Test-VendorLayer $vendors $false; Test-HooksPath }
 }
 
 $soft.GetEnumerator() | ForEach-Object { Write-Output "WARN  $($_.Value) file(s): $($_.Key)" }
