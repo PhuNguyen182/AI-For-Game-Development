@@ -799,7 +799,6 @@ if ($IsWindows) {
         Check 'VS-LANE-CLEAN-E4 ... registration is gone' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 's-hd-a1') $false
         Check 'VS-LANE-CLEAN-E4 ... directory is still there' (Test-Path -LiteralPath $w.Path) $true
         Observe 'VS-LANE-CLEAN-E4 run' ($r.Text -replace "`n", ' | ')
-        Observe 'VS-LANE-CLEAN-E4 still registered after the failed removal' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 'lane/s/hd-a1')
     } finally { $held.Dispose() }
 
     # E4b: a file held open in the worktree's git dir: git deletes the directory, then cannot drop the registration.

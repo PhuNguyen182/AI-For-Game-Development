@@ -341,14 +341,16 @@ function Find-NestedGit([string]$Root) {
         $dir = $stack.Pop()
         try { $items = @([IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos('*', [IO.SearchOption]::TopDirectoryOnly)) }
         catch { return "ERR:cannot read $dir ($($_.Exception.Message))" }
-        $bare = 0
+        $hasHead = $hasObjects = $hasRefs = $false    # flags, not a count: a case-sensitive disk can hold HEAD and head
         foreach ($i in $items) {
             $isDir = [bool]($i.Attributes -band [IO.FileAttributes]::Directory)
-            if (($i.Name -ieq 'HEAD' -and -not $isDir) -or (($i.Name -ieq 'objects' -or $i.Name -ieq 'refs') -and $isDir)) { $bare++ }
+            if ($i.Name -ieq 'HEAD' -and -not $isDir) { $hasHead = $true }
+            elseif ($i.Name -ieq 'objects' -and $isDir) { $hasObjects = $true }
+            elseif ($i.Name -ieq 'refs' -and $isDir) { $hasRefs = $true }
             if ($i.Name -ieq '.git') { if ($dir -ne $Root) { return $i.FullName }; continue }
             if ($isDir -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($i.FullName) }
         }
-        if ($bare -eq 3 -and $dir -ne $Root) { return $dir }
+        if ($hasHead -and $hasObjects -and $hasRefs -and $dir -ne $Root) { return $dir }
     }
     return ''
 }
@@ -587,14 +589,17 @@ try {
                     $rm = Invoke-Git $main $rmArgs
                     if ($rm.Code -ne 0) {
                         # git may have dropped the directory, the registration, both or neither.
-                        try {
-                            $still = @(Get-WorktreeList $main | Where-Object { $_.Path -eq $e.Path }).Count
+                        # Not Get-WorktreeList: it exits on failure, and the other items still need their turn.
+                        $list = Invoke-Git $main @('worktree', 'list', '--porcelain', '-z')
+                        if ($list.Code -ne 0) { $state = 'state unknown' }
+                        else {
+                            $still = @($list.Out -split "`0" | Where-Object { $_.StartsWith('worktree ') -and (Get-NormPath $_.Substring(9)) -eq $e.Path }).Count
                             $there = Test-Path -LiteralPath $e.Path
                             $state = if ($still -and $there) { 'the directory remains and it is still a registered worktree' }
                                 elseif ($still) { 'the directory is gone but it is still a registered worktree' }
                                 elseif ($there) { 'the directory remains and is no longer a registered worktree' }
                                 else { 'the directory is gone and it is no longer a registered worktree' }
-                        } catch { $state = 'state unknown' }
+                        }
                         Write-Output "Kept worktree: $($e.Path) (removal failed: $(Join-Err $rm.Err); $state)"; $kept++; continue
                     }
                     Write-Output "Removed worktree: $($e.Path) ($label, proof: $proof)"
