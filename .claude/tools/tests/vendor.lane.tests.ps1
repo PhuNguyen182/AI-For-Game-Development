@@ -651,7 +651,7 @@ $cloneTip = Add-LaneCommit $clone 'only.txt' "exists only in the nested reposito
 Check 'VS-LANE-CLEAN-E5 fixture: the nested repository has its own commit' ($cloneTip -match '^[0-9a-f]{40,64}$') $true
 Check 'VS-LANE-CLEAN-E5 fixture: the lane worktree status is clean' (Get-LaneGit $w.Path @('status', '--porcelain', '--untracked-files=all')) ''
 $r = Invoke-LaneClean $fx
-Check "VS-LANE-CLEAN-E5 nested repository in an ignored directory: worktree kept, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-ni-a1 ') $true
+Check "VS-LANE-CLEAN-E5 nested repository in an ignored directory: worktree kept, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-ni-a1 \(has a nested repository: .+clone.\.git\)') $true
 Check 'VS-LANE-CLEAN-E5 nested repository: its file survives' (Test-Path -LiteralPath (Join-Path $clone 'only.txt')) $true
 Check 'VS-LANE-CLEAN-E5 nested repository: its commit survives' ((Test-Path -LiteralPath (Join-Path $clone '.git')) -and (Get-LaneGit $clone @('rev-parse', 'HEAD')).Trim() -eq $cloneTip) $true
 
@@ -668,6 +668,60 @@ $r = Invoke-LaneClean $fx
 Check "VS-LANE-CLEAN-E5b nested repository with an -Apply proof: worktree kept with the path, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-na-a1 \(has a nested repository: .+clone.\.git\)') $true
 Check 'VS-LANE-CLEAN-E5b ... its commit survives' ((Get-LaneGit $clone @('rev-parse', 'HEAD')).Trim()) $cloneTip
 Check 'VS-LANE-CLEAN-E5b ... lane branch kept' ((Get-LaneGit $fx.Main @('rev-parse', '--verify', 'refs/heads/lane/s/na-a1')).Trim()) $tip
+
+# E5c: a bare repository has no .git entry; it is kept on both proof paths.
+foreach ($proof in 'merged', 'applied') {
+    $fx = New-LaneFixture "c-nested-bare-$proof"
+    $w = New-LaneWorktree $fx 'br'
+    if ($proof -eq 'applied') {
+        [void](Add-LaneCommit $w.Path 'worker.txt' "committed in the lane`n")
+        $a = Invoke-LaneTool @('-Apply', '-Worktree', $w.Path, '-Base', $w.Sha)
+        Check "VS-LANE-CLEAN-E5c $proof fixture: -Apply exit 0" $a.Code 0
+        Save-LaneMain $fx
+    }
+    $bare = Join-Path $w.Path 'build/mirror'
+    git init -q --bare $bare 2>&1 | Out-Null
+    $src = New-Repo (Join-Path $tmp "lane-bare-src-$proof")
+    $bareTip = Add-LaneCommit $src 'only.txt' "exists only in the bare repository`n"
+    git -C $bare fetch -q $src 'HEAD:refs/heads/main' 2>&1 | Out-Null
+    Check "VS-LANE-CLEAN-E5c $proof fixture: the bare repository holds the commit" ((Get-LaneGit $bare @('rev-parse', '--verify', 'refs/heads/main')).Trim()) $bareTip
+    Check "VS-LANE-CLEAN-E5c $proof fixture: the lane worktree status is clean" (Get-LaneGit $w.Path @('status', '--porcelain', '--untracked-files=all')) ''
+    $r = Invoke-LaneClean $fx
+    Check "VS-LANE-CLEAN-E5c $proof bare repository: worktree kept with the path, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-br-a1 \(has a nested repository: .+build.mirror\)') $true
+    Check "VS-LANE-CLEAN-E5c $proof ... its commit still resolves" ((Get-LaneGit $bare @('rev-parse', '--verify', 'refs/heads/main')).Trim()) $bareTip
+}
+
+# E5d: a gitlink in the index with an empty directory and no nested .git: the index guard alone keeps it.
+$fx = New-LaneFixture 'c-gitlink'
+$w = New-LaneWorktree $fx 'gl'
+git -C $w.Path update-index --add --cacheinfo "160000,$($w.Sha),sub" 2>&1 | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $w.Path 'sub') | Out-Null
+git -C $w.Path commit -q -m 'add gitlink' 2>&1 | Out-Null
+git -C $fx.Main merge -q --ff-only 'lane/s/gl-a1' 2>&1 | Out-Null
+Check 'VS-LANE-CLEAN-E5d fixture: main holds the gitlink' ((Get-LaneGit $fx.Main @('ls-tree', 'main', 'sub')) -match '^160000 ') $true
+Check 'VS-LANE-CLEAN-E5d fixture: the lane worktree status is clean' (Get-LaneGit $w.Path @('status', '--porcelain', '--untracked-files=all')) ''
+$r = Invoke-LaneClean $fx
+Check "VS-LANE-CLEAN-E5d gitlink without a nested .git: kept, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-gl-a1 \(has a submodule or nested repository\)') $true
+Check 'VS-LANE-CLEAN-E5d ... directory still there' (Test-Path -LiteralPath (Join-Path $w.Path 'sub')) $true
+
+# E5e: an ignored directory the scan cannot read keeps the worktree.
+$fx = New-LaneFixture 'c-unreadable'
+$w = New-LaneWorktree $fx 'ur'
+$sealed = Join-Path $w.Path 'build/sealed'
+Write-LaneFile $w.Path 'build/sealed/x.txt' "sealed`n"
+if ($IsWindows) { icacls $sealed /deny '*S-1-1-0:(RD)' | Out-Null } else { chmod 000 $sealed }
+try {
+    $readable = $true
+    try { [void]@([IO.DirectoryInfo]::new($sealed).EnumerateFileSystemInfos()) } catch { $readable = $false }
+    if ($readable) { Observe 'VS-LANE-CLEAN-E5e' 'not run: this account reads the directory despite the deny' }
+    else {
+        $r = Invoke-LaneClean $fx
+        Check "VS-LANE-CLEAN-E5e unreadable ignored directory: kept, exit 1 [output: $($r.Text -replace "`n", ' | ')]" ($r.Code -eq 1 -and $r.Text -match '(?m)^Kept worktree: .+s-ur-a1 \(nested repository scan failed: cannot read .+sealed') $true
+        Check 'VS-LANE-CLEAN-E5e ... worktree still registered' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 'lane/s/ur-a1') $true
+    }
+} finally {
+    if ($IsWindows) { icacls $sealed /remove:d '*S-1-1-0' | Out-Null } else { chmod 700 $sealed }
+}
 
 # E1: with the main checkout on a lane branch of the slug, -Into HEAD would prove that branch's work against itself.
 $fx = New-LaneFixture 'c-into-head-lane'
@@ -742,8 +796,25 @@ if ($IsWindows) {
         Check 'VS-LANE-CLEAN-E4 ... no branch deletion printed' ($r.Text -match '(?m)^Deleted branch: ') $false
         Check 'VS-LANE-CLEAN-E4 ... lane branch still at its tip' ((Get-LaneGit $fx.Main @('rev-parse', '--verify', 'refs/heads/lane/s/hd-a1')).Trim()) $tip
         Check 'VS-LANE-CLEAN-E4 ... failure line says the directory remains and is no longer a registered worktree' ($r.Text -match '(?m)^Kept worktree: .+s-hd-a1 \(removal failed: .*the directory remains and is no longer a registered worktree\)') $true
+        Check 'VS-LANE-CLEAN-E4 ... registration is gone' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 's-hd-a1') $false
+        Check 'VS-LANE-CLEAN-E4 ... directory is still there' (Test-Path -LiteralPath $w.Path) $true
         Observe 'VS-LANE-CLEAN-E4 run' ($r.Text -replace "`n", ' | ')
         Observe 'VS-LANE-CLEAN-E4 still registered after the failed removal' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 'lane/s/hd-a1')
+    } finally { $held.Dispose() }
+
+    # E4b: a file held open in the worktree's git dir: git deletes the directory, then cannot drop the registration.
+    $fx = New-LaneFixture 'c-held-admin'
+    $w = New-LaneWorktree $fx 'ha'
+    $admin = (Get-LaneGit $w.Path @('rev-parse', '--path-format=absolute', '--git-dir')).Trim()
+    Write-LaneFile $admin '0-held' "held open`n"
+    $held = [IO.File]::Open((Join-Path $admin '0-held'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $r = Invoke-LaneClean $fx
+        Observe 'VS-LANE-CLEAN-E4b run' ($r.Text -replace "`n", ' | ')
+        Check 'VS-LANE-CLEAN-E4b failed removal, registration kept: exit 1' $r.Code 1
+        Check 'VS-LANE-CLEAN-E4b ... failure line says it is still registered and the directory is gone' ($r.Text -match '(?m)^Kept worktree: .+s-ha-a1 \(removal failed: .*the directory is gone but it is still a registered worktree\)') $true
+        Check 'VS-LANE-CLEAN-E4b ... still in the worktree list' ((Get-LaneGit $fx.Main @('worktree', 'list', '--porcelain')) -match 's-ha-a1') $true
+        Check 'VS-LANE-CLEAN-E4b ... lane branch kept' (Test-LaneRef $fx.Main 'refs/heads/lane/s/ha-a1') $true
     } finally { $held.Dispose() }
 }
 

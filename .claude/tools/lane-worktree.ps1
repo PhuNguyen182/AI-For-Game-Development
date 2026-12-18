@@ -37,7 +37,9 @@ stray writes into the main checkout around a worktree dispatch, and clean up a s
       what -Apply recorded and one commit in <base>..<ref> holds that change at every touched path (git worktree
       remove --force). Ignored files go with it. Never removed: a worktree outside <main>/.claude/worktrees/ or reached
       through a link, whatever its branch (its directory gone included), the main checkout, a locked worktree, one holding the
-      cwd or this script, one mid merge/rebase/cherry-pick, one with a submodule or nested repository.
+      cwd or this script, one mid merge/rebase/cherry-pick, one with a submodule or nested repository. A nested
+      repository is a `.git` entry, or a bare or mirror one (HEAD file, objects/ and refs/), anywhere below the
+      worktree, ignored directories included.
       A branch goes when no remaining worktree holds it and its tip is in <ref> or its worktree passed the -Apply
       proof; a tag when its commit is in <ref> or its tree is the tree of a commit there; feature/<s> when it is in
       <ref>, is not <ref> and is not checked out. Anything unproven, or whose check fails, is kept with a reason.
@@ -329,7 +331,8 @@ function Test-Applied([string]$Root, [string]$Path, [string]$GitDir, [string]$He
     return New-Verdict 'keep' "no commit in $IntoName holds the applied change"
 }
 
-# First `.git` file or folder below a worktree root, ignored directories included; the root's own `.git` is skipped.
+# First repository below a worktree root, ignored directories included: a `.git` file or folder, or a bare or mirror
+# repository (a directory with a HEAD file, objects/ and refs/). The root's own `.git` is skipped.
 # Links and junctions are listed, never entered. Returns a path, '' for none, or 'ERR:<reason>' when a directory cannot be read.
 function Find-NestedGit([string]$Root) {
     $stack = [Collections.Generic.Stack[string]]::new()
@@ -338,10 +341,14 @@ function Find-NestedGit([string]$Root) {
         $dir = $stack.Pop()
         try { $items = @([IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos('*', [IO.SearchOption]::TopDirectoryOnly)) }
         catch { return "ERR:cannot read $dir ($($_.Exception.Message))" }
+        $bare = 0
         foreach ($i in $items) {
+            $isDir = [bool]($i.Attributes -band [IO.FileAttributes]::Directory)
+            if (($i.Name -ieq 'HEAD' -and -not $isDir) -or (($i.Name -ieq 'objects' -or $i.Name -ieq 'refs') -and $isDir)) { $bare++ }
             if ($i.Name -ieq '.git') { if ($dir -ne $Root) { return $i.FullName }; continue }
-            if (($i.Attributes -band [IO.FileAttributes]::Directory) -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($i.FullName) }
+            if ($isDir -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($i.FullName) }
         }
+        if ($bare -eq 3 -and $dir -ne $Root) { return $dir }
     }
     return ''
 }
@@ -578,9 +585,18 @@ try {
                     # One --force at most: git still refuses a locked worktree.
                     $rmArgs = @('worktree', 'remove') + @(if ($v.Action -eq 'applied') { '--force' }) + @('--', $e.Path)
                     $rm = Invoke-Git $main $rmArgs
-                    if ($rm.Code -ne 0) { $still = @(Get-WorktreeList $main | Where-Object { $_.Path -eq $e.Path }).Count
-                        $state = if ($still) { 'it is still a registered worktree' } else { 'the directory remains and is no longer a registered worktree' }
-                        Write-Output "Kept worktree: $($e.Path) (removal failed: $(Join-Err $rm.Err); $state)"; $kept++; continue }
+                    if ($rm.Code -ne 0) {
+                        # git may have dropped the directory, the registration, both or neither.
+                        try {
+                            $still = @(Get-WorktreeList $main | Where-Object { $_.Path -eq $e.Path }).Count
+                            $there = Test-Path -LiteralPath $e.Path
+                            $state = if ($still -and $there) { 'the directory remains and it is still a registered worktree' }
+                                elseif ($still) { 'the directory is gone but it is still a registered worktree' }
+                                elseif ($there) { 'the directory remains and is no longer a registered worktree' }
+                                else { 'the directory is gone and it is no longer a registered worktree' }
+                        } catch { $state = 'state unknown' }
+                        Write-Output "Kept worktree: $($e.Path) (removal failed: $(Join-Err $rm.Err); $state)"; $kept++; continue
+                    }
                     Write-Output "Removed worktree: $($e.Path) ($label, proof: $proof)"
                 }
                 $removed++; $gone += $e.Path

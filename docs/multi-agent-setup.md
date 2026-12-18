@@ -199,8 +199,9 @@ nothing: run it after the commit or merge, and only while no dispatch of the slu
 
 Everything else is kept with a reason (exit 1), including a worktree outside `.claude/worktrees/` or behind a link
 (whatever its branch), a locked worktree, one holding the cwd, one mid-merge or
-mid-rebase, one with a nested repository, and any item whose check fails. `backup/*` tags without a slug are listed,
-never deleted. `git-guard.ps1` blocks a `-Clean` call whose cwd is not the project root: the allow rule names the script
+mid-rebase, one with a submodule or nested repository (a `.git` entry, or a bare or mirror repository with a `HEAD`
+file, `objects/` and `refs/`, anywhere below it, ignored directories included), and any item whose check fails.
+`backup/*` tags without a slug are listed, never deleted. `git-guard.ps1` blocks a `-Clean` call whose cwd is not the project root: the allow rule names the script
 by a relative path.
 
 ## 7. Routing and failover
