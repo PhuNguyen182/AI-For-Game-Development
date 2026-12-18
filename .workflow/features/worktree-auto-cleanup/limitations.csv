@@ -1,0 +1,7 @@
+id,date,text,accepted_by,mirrored
+LIM-001,2026-12-18,BUG-0014: -Clean leaves an empty folder behind an ignored junction; no data lost,main GD,DEBT-038
+LIM-002,2026-12-18,AC20 live trial ran after the merge into develop and passed (live-trial.md); resolved,main GD,DEBT-039
+LIM-003,2026-12-18,Linux and macOS not verified,main GD,DEBT-040
+LIM-004,2026-12-18,"No test for: state unknown, mixed-case HEAD/head, two of four failed-removal messages, Test-Applied gitlink guard; E4/E4b Windows only; bare repo at the worktree root and a repo created between scan and removal not covered",main GD,DEBT-041
+LIM-005,2026-12-18,Last three Low fixes (6c31725) not code-reviewed; security review not re-run on the BUG-0013 changes,main GD,DEBT-042
+LIM-006,2026-12-18,Nested-repository scan slows -Clean on large worktrees; any ignored .git keeps the worktree,main GD,DEBT-043
