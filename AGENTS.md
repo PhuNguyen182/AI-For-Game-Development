@@ -29,6 +29,9 @@ Loaded by Claude and copied into AGENTS.md by .claude/tools/vendor-sync.ps1. Edi
 - No silent scope cut: never drop a requirement, call partial work done, or give advice instead of doing the work.
 - Before retrying a state-changing action (push, build, Editor mutation, device op), inspect real state — a failure is not proof of no side effect.
 
+### Reuse before building
+- When tasked with implementing a complex feature or requirement, you must prioritize researching and leveraging existing open-source libraries, plugins, frameworks, or assets from GitHub and reputable developer forums before writing code from scratch. Focus exclusively on well-maintained, community-vetted solutions with high trust and positive reviews. Before recommending or integrating any third-party resource, thoroughly evaluate its licensing terms and weigh key trade-offs—such as performance, security, and scalability—to ensure it fits the project's constraints. Strictly avoid reinventing the wheel or building redundant tools when proven, high-quality solutions already exist.
+
 ### Security — zero tolerance, every file and scope
 - Never write, log, commit or send a real secret (API/private keys, tokens, passwords, keystore/jks/p12/pem/mobileprovision, `.env`, service-account JSON) or player PII. Reference a credential id or secret store.
 - A public identifier is allowed only when its vendor documents it as client-safe (AdMob IDs, IAP SKUs, bundle id, Steam App ID). Unsure → treat as secret; run `secret-and-supply-chain-scan`.
