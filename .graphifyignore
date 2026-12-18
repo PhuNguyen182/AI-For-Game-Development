@@ -1,0 +1,3 @@
+# Left out of the code graph: run evidence is noise, .agents/ is a generated copy of .claude/.
+.workflow/evidence/
+.agents/

@@ -17,7 +17,9 @@ Shared with every vendor: `shared.md` (language, truth, security, commit format)
 ## Tools
 - Shell: newest PowerShell → Bash → cmd. Drop a rung only on real failure.
 - Unity: Unity CLI (`unity:unity-cli`) → any configured MCP server → classic batchmode. Drop a rung only on failure or a missing capability.
-- Search: XERJ when session start says up (skill `code-search`) → Grep. Never `xerj feedback`, `share` or `init`.
+- Search: `graphify-out/graph.json` exists → `graphify query` first, whatever the session-start line says; else XERJ when up → Grep (skill `code-search`). Never `xerj feedback`, `share` or `init`.
+- Tokens: no repo-wide scan or whole-file read for what the graph or index answers; read only the cited lines.
+- Graph upkeep: hook `graph-update` refreshes code after a turn; before querying code changed this turn, `graphify update .`. Docs: main GD's call (tokens).
 - One Unity Editor and one physical device, project-wide: never two agents on either at once. Writing into the main checkout's `Assets/`, `Packages/` or `ProjectSettings/` holds the Editor: before a direct write, read `.workflow/editor.lock` — another session's hold under 3 h old → ask the main GD.
 - Commits: format and the unasked rule in `shared.md`. Exception: the local commits `/feature` prescribes (step 4 on its `feature/<slug>` branch, the CP4 closure commit with `.workflow/bugs.jsonl`), made by the main session per `git-commit` on the feature's paths only. When the main GD orders a commit or push, run it at once, no confirmation; only the secret hooks may block it.
 - After any change under `.claude/`, run `pwsh -NoProfile -File .claude/tools/vendor-sync.ps1`, then `/verify-layer`.
