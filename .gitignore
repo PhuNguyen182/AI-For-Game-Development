@@ -155,6 +155,10 @@ id_rsa*
 .workflow/evidence/**/*.ips
 .workflow/evidence/**/*.crash
 .workflow/evidence/**/*.txt
+# Throwaway check scripts a run leaves beside its evidence; the .md report records what they did.
+.workflow/evidence/**/*.py
+.workflow/evidence/**/*.ps1
+.workflow/evidence/**/*.sh
 # External-worker runs (dispatch-external.ps1): event streams, envelopes, patches and logs stay local like the dumps
 # above; the vendor status file, run pointers, brief files and a worker's temp folder are per-machine state.
 .workflow/evidence/**/*.jsonl
